@@ -35446,7 +35446,7 @@ function copyTimedAudio(song, chunk, position, shift, songOffset) {
 }
 
 // src/fast-export.js
-async function exportRecording({ video, song, duration, delay, startOffset = 0, mirrored, onProgress, signal }) {
+async function exportRecording({ video, song, songBuffer: decodedSong, duration, delay, startOffset = 0, mirrored, onProgress, signal }) {
   signal?.throwIfAborted();
   if (!window.AudioEncoder || !window.VideoDecoder || !await canEncodeAudio("aac")) {
     throw new Error("Fast export needs AAC encoding and WebCodecs. Update iOS and Safari to version 26 or later.");
@@ -35459,10 +35459,8 @@ async function exportRecording({ video, song, duration, delay, startOffset = 0, 
   };
   signal?.addEventListener("abort", cancel, { once: true });
   try {
-    onProgress("Preparing music\u2026");
-    const songData = await song.arrayBuffer();
-    signal?.throwIfAborted();
-    const songBuffer = await context.decodeAudioData(songData);
+    onProgress(0);
+    const songBuffer = decodedSong || await context.decodeAudioData(await song.arrayBuffer());
     signal?.throwIfAborted();
     input = new Input({ formats: ALL_FORMATS, source: new BlobSource(video) });
     const target = new BufferTarget();
@@ -35489,14 +35487,15 @@ async function exportRecording({ video, song, duration, delay, startOffset = 0, 
       const length = Math.min(rate, total - pos);
       const chunk = context.createBuffer(channels, length, rate);
       copyTimedAudio(songBuffer, chunk, pos, shift, songOffset);
-      onProgress(`Saving\u2026 ${Math.min(99, Math.round(pos / total * 100))}%`);
       await Promise.all([audio.add(chunk), conversion.execute({ until: (pos + length) / rate })]);
+      onProgress(Math.min(99, Math.round((pos + length) / total * 100)));
     }
     signal?.throwIfAborted();
     audio.close();
     if (conversion.state !== "done") await conversion.execute();
     await output.finalize();
     signal?.throwIfAborted();
+    onProgress(100);
     return new Blob([target.buffer], { type: "video/mp4" });
   } finally {
     signal?.removeEventListener("abort", cancel);

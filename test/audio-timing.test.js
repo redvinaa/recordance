@@ -26,3 +26,18 @@ test('export chunks match the preview timeline for early and late music', () => 
     }
   }
 });
+
+
+test('+35 ms is preserved at real audio sample rates across chunk boundaries', () => {
+  for (const rate of [44100, 48000]) {
+    const song = buffer([new Float32Array(rate * 3)]);
+    song.getChannelData(0)[rate] = 1;
+    for (const delay of [-0.035, 0, 0.035]) {
+      const shift = Math.round(delay * rate), output = new Float32Array(rate * 3);
+      for (let position = 0; position < output.length; position += rate) {
+        copyTimedAudio(song, buffer([output.subarray(position, position + rate)]), position, shift, 0);
+      }
+      assert.equal(output.indexOf(1), rate + shift);
+    }
+  }
+});

@@ -2,8 +2,9 @@ const $ = id => document.getElementById(id);
 // A video-only preview isolates iOS fullscreen playback from the separate song player.
 const diagnoseVideo = typeof location !== 'undefined' && new URLSearchParams(location.search).get('diagnose') === 'video';
 const ui = Object.fromEntries(['song','songName','songStartOffset','startOffsetValue','startTicks','demo','camera','cameraLabel','cameraIcon','photo','photoIcon','photoPreview','live','liveFrame','front','back','mirror','mirrorRow','resolution','fps','cameraActual','level','levelBar','countdown','record','stop','stopLabel','preview','offset','offsetValue','save','saveIcon','saveSpinner','saveLabel','again','againLabel','status','statusText'].map(id => [id, $(id)]));
-let stream, recorder, chunks = [], videoURL, songURL, songFile, videoBlob, songStart = 0, animation, exporting = false, exportController;
-let audioContext, previewWaiting = false, musicPlayPending = false, previewGeneration = 0, syncNeedsAlignment = true, syncVersion = 0;
+let stream, recorder, chunks = [], videoURL, songURL, songFile, videoBlob, songStart = 0, exporting = false, exportController;
+let previewSongBuffer, previewMusicSource;
+let audioContext, previewWaiting = false, syncNeedsAlignment = true, syncVersion = 0;
 let facing = 'environment', recordedMirrored = false, recordedSongOffset = 0, photoURL, inReview = false, songReady = false;
 let songIdentityReady = true, songId = null, songSelectionVersion = 0, pendingSongOffset = null;
 let startDelay = 0, startPending = false, countdownTimer, startGeneration = 0, levelEnabled = false;
@@ -94,47 +95,45 @@ const format = () => {
 function ready() { ui.record.disabled = !stream || !songReady || !songIdentityReady || startPending || recorder?.state === 'recording'; ui.photo.disabled = !stream || startPending || inReview || recorder?.state === 'recording'; }
 function error(e) { console.error(e); message(e?.message || String(e)); }
 async function audioSetup() {
-  if (!audioContext) audioContext = new AudioContext();
+  if (!audioContext) audioContext = new AudioContext({ latencyHint: 'interactive' });
   if (audioContext.state !== 'running') await audioContext.resume();
 }
+function stopPreviewMusic() {
+  if (previewMusicSource) { previewMusicSource.stop(); previewMusicSource.disconnect(); previewMusicSource = null; }
+}
 function stopSync() {
-  ++syncVersion; cancelAnimationFrame(animation); syncNeedsAlignment = true;
+  stopPreviewMusic();
+  ++syncVersion; syncNeedsAlignment = true;
   music.pause();
 }
-// Align only on play, seek, buffering recovery or a timing adjustment.
-function sync(forceAlignment = false) {
-  cancelAnimationFrame(animation);
-  if (diagnoseVideo) return;
-  if (ui.preview.paused || ui.preview.seeking || previewWaiting) return;
-  const elapsed = ui.preview.currentTime - songStart - offset();
-  const target = recordedSongOffset + elapsed;
-  if (elapsed < 0) {
-    music.pause(); syncNeedsAlignment = true;
-    animation = requestAnimationFrame(() => sync());
-  } else if (Number.isFinite(music.duration) && target >= music.duration) {
-    music.pause(); syncNeedsAlignment = false;
-  } else {
-    if (Math.abs(music.currentTime - target) > (forceAlignment || syncNeedsAlignment ? 0.001 : 0.03)) music.currentTime = target;
-    music.playbackRate = ui.preview.playbackRate || 1;
-    if (music.paused && musicPlayPending) { syncNeedsAlignment = true; return; }
-    syncNeedsAlignment = false;
-    if (music.paused) {
-      const version = ++syncVersion;
-      musicPlayPending = true;
-      Promise.resolve(music.play()).then(() => {
-        if (version !== syncVersion) {
-          if (!ui.preview.paused && !ui.preview.seeking && !previewWaiting) syncNeedsAlignment = true;
-          else music.pause();
-        } else if (!ui.preview.paused && !ui.preview.seeking && !previewWaiting) {
-          // Starting the separate audio player can take time; align to the video now.
-          sync(true);
-        }
-      }).catch(e => { if (e?.name !== 'AbortError') error(e); }).finally(() => {
-        musicPlayPending = false;
-        if (syncNeedsAlignment && !ui.preview.paused && !ui.preview.seeking && !previewWaiting) sync();
-      });
-    }
+// Schedule decoded samples instead of seeking a second media element. That element's
+// startup/seek latency can be larger than a small adjustment such as +35 ms.
+function syncDecodedMusic() {
+  stopPreviewMusic();
+  if (audioContext.state !== 'running') {
+    const version = ++syncVersion;
+    void audioContext.resume().then(() => { if (version === syncVersion) sync(); }).catch(error);
+    return;
   }
+  const rate = ui.preview.playbackRate || 1;
+  // The audio render clock runs ahead of the sound reaching the output device.
+  const stamp = audioContext.getOutputTimestamp?.();
+  const latency = stamp?.contextTime > 0
+    ? Math.max(0, Math.min(0.5, audioContext.currentTime - stamp.contextTime - (performance.now() - stamp.performanceTime) / 1000))
+    : Math.max(0, audioContext.outputLatency || audioContext.baseLatency || 0);
+  const elapsed = ui.preview.currentTime - songStart - offset() + latency * rate;
+  const target = recordedSongOffset + Math.max(0, elapsed);
+  if (target >= previewSongBuffer.duration) return;
+  const source = audioContext.createBufferSource();
+  source.buffer = previewSongBuffer; source.playbackRate.value = rate;
+  source.connect(audioContext.destination);
+  source.start(audioContext.currentTime + Math.max(0, -elapsed) / rate, target);
+  previewMusicSource = source; syncNeedsAlignment = false;
+}
+// Align only on play, seek, buffering recovery or a timing adjustment.
+function sync() {
+  if (diagnoseVideo || !previewSongBuffer || ui.preview.paused || ui.preview.seeking || previewWaiting) return;
+  syncDecodedMusic();
 }
 
 let demoPlaying = false;
@@ -328,7 +327,7 @@ ui.record.onclick = async () => {
     recordedSongOffset = Number(ui.songStartOffset.value);
     clearPhoto(); startPending = true; lockRecordingControls(true); ready();
     ui.record.hidden = true; ui.stop.hidden = false; ui.stopLabel.textContent = 'Cancel';
-    stopDemo(); if (startDelay) await audioSetup();
+    stopDemo(); await audioSetup();
     if (generation !== startGeneration) return;
     // Unlock playback inside the tap gesture before a delayed start on iOS.
     music.pause(); music.currentTime = recordedSongOffset;
@@ -359,11 +358,20 @@ ui.record.onclick = async () => {
           lockRecordingControls(true); ui.offset.disabled = false; ui.offsetValue.disabled = false;
           ui.save.disabled = ui.again.disabled = true; message('Preparing preview…');
           try {
-            const { preparePreview } = await import('/fast-export.js?v=33');
+            const { preparePreview } = await import('/fast-export.js?v=34');
             videoBlob = await preparePreview(original);
           } catch (e) {
             console.warn('Could not remux preview; using original recording.', e);
             videoBlob = original;
+          }
+          try {
+            // Reuse these exact decoded samples when exporting the adjusted take.
+            previewSongBuffer = await audioContext.decodeAudioData(await songFile.arrayBuffer());
+          } catch (e) {
+            previewSongBuffer = null;
+            error(new Error('Could not prepare music for review. Try recording again.', { cause: e }));
+            ui.again.disabled = false;
+            return;
           }
           videoURL = URL.createObjectURL(videoBlob); ui.preview.src = videoURL;
           ui.save.disabled = ui.again.disabled = false;
@@ -422,26 +430,25 @@ ui.stop.onclick = () => {
   else if (recorder?.state === 'recording') recorder.stop();
 };
 ui.preview.onplaying = () => {
-  ++previewGeneration;
   if (ui.preview.paused || ui.preview.seeking) return;
   previewWaiting = false; if (syncNeedsAlignment) sync();
 };
-ui.preview.onwaiting = () => { ++previewGeneration; previewWaiting = true; stopSync(); };
-ui.preview.onseeking = () => { ++previewGeneration; stopSync(); };
+ui.preview.onwaiting = () => { previewWaiting = true; stopSync(); };
+ui.preview.onseeking = () => { stopSync(); };
 ui.preview.onseeked = () => {
   if (!ui.preview.paused && ui.preview.readyState >= 3) {
     previewWaiting = false; if (syncNeedsAlignment) sync();
   }
 };
-ui.preview.onratechange = () => { music.playbackRate = ui.preview.playbackRate || 1; };
-ui.preview.onpause = () => { ++previewGeneration; previewWaiting = false; stopSync(); };
+ui.preview.onratechange = () => { if (!ui.preview.paused) sync(); };
+ui.preview.onpause = () => { previewWaiting = false; stopSync(); };
 ui.preview.onended = stopSync;
-ui.offset.oninput = () => { if (ui.offset.disabled) return; format(); saveSettings(); if (!ui.preview.paused) sync(true); };
-ui.offset.onchange = () => { if (!ui.preview.paused) sync(true); };
+ui.offset.oninput = () => { if (ui.offset.disabled) return; format(); saveSettings(); if (!ui.preview.paused) sync(); };
+ui.offset.onchange = () => { if (!ui.preview.paused) sync(); };
 ui.offsetValue.onclick = () => { if (ui.offset.disabled) return; ui.offset.value = '0'; ui.offset.oninput(); ui.offset.onchange(); };
 ui.again.onclick = async () => {
   if (exporting) { cancelSave(); return; }
-  inReview = false; stopSync(); music.muted = false; ui.preview.pause(); ui.preview.removeAttribute('src'); ui.preview.load();
+  inReview = false; stopSync(); previewSongBuffer = null; music.muted = false; ui.preview.pause(); ui.preview.removeAttribute('src'); ui.preview.load();
   ui.preview.hidden = true; ui.live.hidden = false; ui.liveFrame.classList.remove('reviewing');
   ui.camera.hidden = false; ui.record.hidden = false; ui.save.hidden = true; ui.again.hidden = true;
   lockRecordingControls(false); ready(); message('');
@@ -449,24 +456,23 @@ ui.again.onclick = async () => {
 };
 function cancelSave() {
   if (!exportController || exportController.signal.aborted) return;
-  exportController.abort(); ui.again.disabled = true; ui.againLabel.textContent = 'Cancelling…'; message('Cancelling…');
+  exportController.abort(); ui.again.disabled = true; ui.againLabel.textContent = 'Cancelling…';
 }
 function updateSaveControls() {
   ui.save.disabled = exporting; ui.save.setAttribute('aria-busy', String(exporting));
   ui.saveIcon.hidden = exporting; ui.saveSpinner.hidden = !exporting;
-  ui.saveLabel.textContent = exporting ? 'Saving…' : 'Save video';
+  ui.saveLabel.textContent = exporting ? '0%' : 'Save video';
   ui.again.disabled = false; ui.againLabel.textContent = exporting ? 'Cancel' : 'Record again';
   ui.offset.disabled = ui.offsetValue.disabled = !inReview || exporting;
 }
 ui.save.onclick = async () => {
   if (exporting) return;
   try {
-    exporting = true; exportController = new AbortController(); updateSaveControls();
+    exporting = true; exportController = new AbortController(); updateSaveControls(); message('');
     ui.preview.pause();
     if (!videoBlob || !songFile || !Number.isFinite(ui.preview.duration) || !ui.preview.duration) throw new Error('Video is not ready to save yet.');
-    message('Preparing export…');
-    const { exportRecording } = await import('/fast-export.js?v=33');
-    const blob = await exportRecording({ video: videoBlob, song: songFile, duration: ui.preview.duration, delay: songStart + offset(), startOffset: recordedSongOffset, mirrored: recordedMirrored, onProgress: text => { if (!exportController.signal.aborted) message(text); }, signal: exportController.signal });
+    const { exportRecording } = await import('/fast-export.js?v=34');
+    const blob = await exportRecording({ video: videoBlob, song: songFile, songBuffer: previewSongBuffer, duration: ui.preview.duration, delay: songStart + offset(), startOffset: recordedSongOffset, mirrored: recordedMirrored, onProgress: percent => { if (!exportController.signal.aborted) ui.saveLabel.textContent = `${percent}%`; }, signal: exportController.signal });
     exportController.signal.throwIfAborted();
     if (!blob.size) throw new Error('The exported video is empty.');
     const url = URL.createObjectURL(blob), link = document.createElement('a');
@@ -478,4 +484,4 @@ ui.save.onclick = async () => {
   finally { exporting = false; exportController = null; updateSaveControls(); }
 };
 format();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=33').catch(console.warn);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=34').catch(console.warn);
