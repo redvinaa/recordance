@@ -1,7 +1,7 @@
 const $ = id => document.getElementById(id);
 // A video-only preview isolates iOS fullscreen playback from the separate song player.
 const diagnoseVideo = typeof location !== 'undefined' && new URLSearchParams(location.search).get('diagnose') === 'video';
-const ui = Object.fromEntries(['song','songName','songStartOffset','startOffsetValue','startTicks','demo','camera','cameraLabel','cameraIcon','photo','photoIcon','photoPreview','live','liveFrame','front','back','mirror','mirrorRow','resolution','fps','cameraActual','level','levelBar','countdown','record','stop','stopLabel','preview','offset','offsetValue','save','again','status','statusText','cancelSave'].map(id => [id, $(id)]));
+const ui = Object.fromEntries(['song','songName','songStartOffset','startOffsetValue','startTicks','demo','camera','cameraLabel','cameraIcon','photo','photoIcon','photoPreview','live','liveFrame','front','back','mirror','mirrorRow','resolution','fps','cameraActual','level','levelBar','countdown','record','stop','stopLabel','preview','offset','offsetValue','save','saveIcon','saveSpinner','saveLabel','again','againLabel','status','statusText'].map(id => [id, $(id)]));
 let stream, recorder, chunks = [], videoURL, songURL, songFile, videoBlob, songStart = 0, animation, exporting = false, exportController;
 let audioContext, previewWaiting = false, musicPlayPending = false, previewGeneration = 0, syncNeedsAlignment = true, syncVersion = 0;
 let facing = 'environment', recordedMirrored = false, recordedSongOffset = 0, photoURL, inReview = false, songReady = false;
@@ -87,7 +87,7 @@ const message = text => { ui.statusText.textContent = text; ui.status.hidden = !
 const offset = () => { const x = Number(ui.offset.value); return x * Math.abs(x); };
 const format = () => {
   const n = Math.round(offset() * 1000);
-  const text = `${n > 0 ? '+' : ''}${n || 0} ms`;
+  const text = `${n > 0 ? '+' : ''}${n || 0} ms${n > 0 ? ' later' : n < 0 ? ' earlier' : ''}`;
   ui.offsetValue.textContent = text;
   ui.offset.setAttribute('aria-valuetext', text);
 };
@@ -109,7 +109,7 @@ function sync(forceAlignment = false) {
   const elapsed = ui.preview.currentTime - songStart - offset();
   const target = recordedSongOffset + elapsed;
   if (elapsed < 0) {
-    music.pause();
+    music.pause(); syncNeedsAlignment = true;
     animation = requestAnimationFrame(() => sync());
   } else if (Number.isFinite(music.duration) && target >= music.duration) {
     music.pause(); syncNeedsAlignment = false;
@@ -125,6 +125,9 @@ function sync(forceAlignment = false) {
         if (version !== syncVersion) {
           if (!ui.preview.paused && !ui.preview.seeking && !previewWaiting) syncNeedsAlignment = true;
           else music.pause();
+        } else if (!ui.preview.paused && !ui.preview.seeking && !previewWaiting) {
+          // Starting the separate audio player can take time; align to the video now.
+          sync(true);
         }
       }).catch(e => { if (e?.name !== 'AbortError') error(e); }).finally(() => {
         musicPlayPending = false;
@@ -268,9 +271,9 @@ delayButtons.forEach(button => button.onclick = () => {
   delayButtons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
 });
 function lockRecordingControls(locked) {
-  ui.front.disabled = ui.back.disabled = ui.mirror.disabled = ui.resolution.disabled = ui.fps.disabled = ui.camera.disabled = ui.song.disabled = ui.offset.disabled = ui.photo.disabled = locked;
+  ui.front.disabled = ui.back.disabled = ui.mirror.disabled = ui.resolution.disabled = ui.fps.disabled = ui.camera.disabled = ui.song.disabled = ui.photo.disabled = locked;
   ui.songStartOffset.disabled = locked || !songReady || !songIdentityReady;
-  ui.offsetValue.disabled = locked;
+  ui.offset.disabled = ui.offsetValue.disabled = !inReview || exporting;
   delayButtons.forEach(button => { button.disabled = locked; });
   ui.demo.disabled = locked || !songReady || !songIdentityReady;
 }
@@ -356,7 +359,7 @@ ui.record.onclick = async () => {
           lockRecordingControls(true); ui.offset.disabled = false; ui.offsetValue.disabled = false;
           ui.save.disabled = ui.again.disabled = true; message('Preparing preview…');
           try {
-            const { preparePreview } = await import('/fast-export.js?v=32');
+            const { preparePreview } = await import('/fast-export.js?v=33');
             videoBlob = await preparePreview(original);
           } catch (e) {
             console.warn('Could not remux preview; using original recording.', e);
@@ -433,26 +436,36 @@ ui.preview.onseeked = () => {
 ui.preview.onratechange = () => { music.playbackRate = ui.preview.playbackRate || 1; };
 ui.preview.onpause = () => { ++previewGeneration; previewWaiting = false; stopSync(); };
 ui.preview.onended = stopSync;
-ui.offset.oninput = () => { format(); saveSettings(); if (!ui.preview.paused) sync(); };
+ui.offset.oninput = () => { if (ui.offset.disabled) return; format(); saveSettings(); if (!ui.preview.paused) sync(true); };
 ui.offset.onchange = () => { if (!ui.preview.paused) sync(true); };
 ui.offsetValue.onclick = () => { if (ui.offset.disabled) return; ui.offset.value = '0'; ui.offset.oninput(); ui.offset.onchange(); };
 ui.again.onclick = async () => {
+  if (exporting) { cancelSave(); return; }
   inReview = false; stopSync(); music.muted = false; ui.preview.pause(); ui.preview.removeAttribute('src'); ui.preview.load();
   ui.preview.hidden = true; ui.live.hidden = false; ui.liveFrame.classList.remove('reviewing');
   ui.camera.hidden = false; ui.record.hidden = false; ui.save.hidden = true; ui.again.hidden = true;
   lockRecordingControls(false); ready(); message('');
   await startCamera();
 };
-ui.cancelSave.onclick = () => { if (exportController) { exportController.abort(); ui.cancelSave.disabled = true; message('Cancelling…'); } };
+function cancelSave() {
+  if (!exportController || exportController.signal.aborted) return;
+  exportController.abort(); ui.again.disabled = true; ui.againLabel.textContent = 'Cancelling…'; message('Cancelling…');
+}
+function updateSaveControls() {
+  ui.save.disabled = exporting; ui.save.setAttribute('aria-busy', String(exporting));
+  ui.saveIcon.hidden = exporting; ui.saveSpinner.hidden = !exporting;
+  ui.saveLabel.textContent = exporting ? 'Saving…' : 'Save video';
+  ui.again.disabled = false; ui.againLabel.textContent = exporting ? 'Cancel' : 'Record again';
+  ui.offset.disabled = ui.offsetValue.disabled = !inReview || exporting;
+}
 ui.save.onclick = async () => {
   if (exporting) return;
   try {
-    exporting = true; exportController = new AbortController(); ui.cancelSave.hidden = false; ui.cancelSave.disabled = false;
-    ui.save.disabled = true; ui.again.disabled = true; ui.offset.disabled = true; ui.offsetValue.disabled = true;
+    exporting = true; exportController = new AbortController(); updateSaveControls();
     ui.preview.pause();
     if (!videoBlob || !songFile || !Number.isFinite(ui.preview.duration) || !ui.preview.duration) throw new Error('Video is not ready to save yet.');
     message('Preparing export…');
-    const { exportRecording } = await import('/fast-export.js?v=32');
+    const { exportRecording } = await import('/fast-export.js?v=33');
     const blob = await exportRecording({ video: videoBlob, song: songFile, duration: ui.preview.duration, delay: songStart + offset(), startOffset: recordedSongOffset, mirrored: recordedMirrored, onProgress: text => { if (!exportController.signal.aborted) message(text); }, signal: exportController.signal });
     exportController.signal.throwIfAborted();
     if (!blob.size) throw new Error('The exported video is empty.');
@@ -462,7 +475,7 @@ ui.save.onclick = async () => {
     setTimeout(() => URL.revokeObjectURL(url), 60000);
     message('');
   } catch (e) { if (exportController?.signal.aborted) message(''); else error(e); }
-  finally { exporting = false; exportController = null; ui.cancelSave.hidden = true; ui.save.disabled = false; ui.again.disabled = false; ui.offset.disabled = false; ui.offsetValue.disabled = false; }
+  finally { exporting = false; exportController = null; updateSaveControls(); }
 };
 format();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=32').catch(console.warn);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=33').catch(console.warn);

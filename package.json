@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test",
     "build": "esbuild src/fast-export.js --bundle --format=esm --target=es2022 --outfile=public/fast-export.js"
   },
   "engines": {
