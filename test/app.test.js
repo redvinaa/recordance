@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
 const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-function app(exportRecording = async () => new Blob(['video']), { getUserMedia } = {}) {
+function app(exportRecording = async () => new Blob(['video']), { getUserMedia, orientation } = {}) {
   const elements = new Map(), intervals = new Map(), timeouts = new Map(), events = new Map();
   const contexts = [], sessionTypes = []; let wallTime = 0, timerId = 0;
   const target = name => ({ addEventListener(type, handler) {
@@ -20,15 +20,15 @@ function app(exportRecording = async () => new Blob(['video']), { getUserMedia }
     createBufferSource() { return { playbackRate: {}, connect() {}, disconnect() {}, stop() { this.stopped = true; }, start(when, offset) { this.when = when; this.offset = offset; } }; }
   }
   class Element {
-    constructor() { this.value = '0'; this.paused = true; this.currentTime = 0; this.duration = 60; this.readyState = 4; this.attributes = {}; this.classList = { add() {}, remove() {}, toggle() {} }; }
+    constructor() { this.value = '0'; this.paused = true; this.currentTime = 0; this.duration = 60; this.readyState = 4; this.attributes = {}; this.style = {}; this.children = []; this.classList = { add() {}, remove() {}, toggle() {} }; }
     setAttribute(name, value) { this.attributes[name] = value; }
     removeAttribute(name) { delete this.attributes[name]; }
     addEventListener() {}
     pause() { this.paused = true; this.onpause?.(); }
     play() { this.paused = false; return Promise.resolve(); }
     load() {}
-    replaceChildren() {}
-    append() {}
+    replaceChildren() { this.children = []; }
+    append(...children) { this.children.push(...children); }
     click() {}
     remove() {}
   }
@@ -38,7 +38,7 @@ function app(exportRecording = async () => new Blob(['video']), { getUserMedia }
   const frames = new Map(); let frame = 0;
   const context = vm.createContext({
     document: { ...target('document'), hidden: false, getElementById: id => elements.get(id), querySelectorAll: () => [], createElement: () => new Element(), body: new Element() },
-    window: target('window'), navigator: { audioSession, mediaDevices: { ...target('devices'), ...(getUserMedia && { getUserMedia }) } }, localStorage: { getItem() { return null; }, setItem() {} },
+    window: { ...target('window'), DeviceOrientationEvent: orientation }, navigator: { audioSession, mediaDevices: { ...target('devices'), ...(getUserMedia && { getUserMedia }) } }, localStorage: { getItem() { return null; }, setItem() {} },
     Audio: Element, AudioContext: FakeAudioContext, Blob, AbortController, URL, console: { ...console, error() {}, warn() {} }, performance: { now: () => wallTime },
     setTimeout: callback => { timeouts.set(++timerId, callback); return timerId; }, clearTimeout: id => timeouts.delete(id),
     setInterval: callback => { intervals.set(++timerId, callback); return timerId; }, clearInterval: id => intervals.delete(id),
@@ -52,7 +52,7 @@ function app(exportRecording = async () => new Blob(['video']), { getUserMedia }
     recordedSongOffset = 10; songStart = 0; previewSongBuffer = { duration: 180 };
     audioContext = new AudioContext(); lockRecordingControls(true);`);
   return { elements, run, review, contexts, sessionTypes,
-    fire(name, type) { for (const handler of events.get(`${name}:${type}`) || []) handler(); },
+    fire(name, type, event = {}) { for (const handler of events.get(`${name}:${type}`) || []) handler(event); },
     advance(ms) { wallTime += ms; for (const callback of [...intervals.values()]) callback(); },
     expireTimeouts() { for (const callback of [...timeouts.values()]) callback(); },
     nextFrame() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); } };
@@ -290,4 +290,69 @@ test('a resume promise that never resolves times out and leaves Play available f
   assert.match(a.elements.get('statusText').textContent, /Tap Play/);
   a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
   assert.ok(a.run('previewMusicSource'));
+});
+
+
+test('motion permission uses click activation and an explicit level button can retry denial', async () => {
+  let requests = 0;
+  const a = app(undefined, { orientation: { requestPermission() { requests++; return Promise.resolve(requests === 1 ? 'denied' : 'granted'); } } });
+  assert.equal(a.elements.get('motionPermission').hidden, false);
+  a.fire('document', 'pointerdown'); await settle();
+  assert.equal(requests, 0, 'touch-down must not consume the motion permission request');
+  a.fire('document', 'click'); await settle();
+  assert.equal(requests, 1);
+  assert.equal(a.elements.get('motionPermission').hidden, false);
+  a.fire('document', 'click'); await settle();
+  assert.equal(requests, 1, 'a denial must not cause repeated prompts on unrelated clicks');
+  await a.run('ui.motionPermission.onclick()');
+  assert.equal(requests, 2);
+  assert.equal(a.elements.get('motionPermission').hidden, true);
+  a.run('globalThis.screen = { orientation: { angle: 0 } };');
+  a.fire('window', 'deviceorientation', { beta: 90, gamma: 0 });
+  assert.equal(a.elements.get('level').hidden, false);
+});
+
+test('start offset ruler labels endpoints and major ticks with song times', () => {
+  const a = app();
+  a.run('songReady = true; ui.songStartOffset.max = 181; ui.songStartOffset.clientWidth = 200; renderStartTicks();');
+  const ticks = a.elements.get('startTicks').children;
+  const labels = ticks.flatMap(tick => tick.children.map(label => label.textContent));
+  assert.deepEqual(labels, ['0:00', '2:00', '3:01']);
+  assert.equal(ticks[0].style.left, '0%');
+  assert.equal(ticks.at(-1).style.left, '100%');
+});
+
+function prepareCountdown(a, delay) {
+  a.run(`globalThis.order = []; beep = () => {};
+    globalThis.MediaRecorder = window.MediaRecorder = class {
+      constructor() { this.state = 'inactive'; }
+      start() { this.state = 'recording'; order.push('record'); }
+      stop() { this.state = 'inactive'; }
+    };
+    stream = {}; songReady = songIdentityReady = true; startDelay = ${delay}; music.duration = 90;
+    music.play = () => { order.push(music.muted && music.volume === 0 ? 'muted unlock' : 'audible song'); music.paused = false; return Promise.resolve(); };`);
+}
+
+test('first recording keeps music muted throughout countdown and starts audible music after recording', async () => {
+  const a = app(); prepareCountdown(a, 3);
+  await a.run('ui.record.onclick()');
+  assert.deepEqual(Array.from(a.run('order')), ['muted unlock']);
+  assert.equal(a.run('music.muted'), true);
+  assert.equal(a.run('music.volume'), 0);
+  assert.equal(a.run('music.paused'), true);
+  a.advance(2999); await settle();
+  assert.deepEqual(Array.from(a.run('order')), ['muted unlock']);
+  a.advance(1); await settle();
+  assert.deepEqual(Array.from(a.run('order')), ['muted unlock', 'record', 'audible song']);
+});
+
+test('cancelling countdown never starts audible music or a recorder and permits another take', async () => {
+  const a = app(); prepareCountdown(a, 5);
+  await a.run('ui.record.onclick()'); a.advance(1000);
+  a.run('ui.stop.onclick()'); a.advance(6000); await settle();
+  assert.deepEqual(Array.from(a.run('order')), ['muted unlock']);
+  assert.equal(a.run('music.paused'), true);
+  assert.equal(a.run('music.muted'), false);
+  assert.equal(a.run('music.volume'), 1);
+  assert.equal(a.elements.get('record').disabled, false);
 });

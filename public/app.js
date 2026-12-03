@@ -1,14 +1,14 @@
 const $ = id => document.getElementById(id);
 // A video-only preview isolates iOS fullscreen playback from the separate song player.
 const diagnoseVideo = typeof location !== 'undefined' && new URLSearchParams(location.search).get('diagnose') === 'video';
-const ui = Object.fromEntries(['song','songName','songStartOffset','startOffsetValue','startTicks','demo','cameraSpace','photo','photoIcon','photoPreview','live','liveFrame','front','back','mirror','mirrorRow','resolution','fps','cameraActual','level','levelBar','countdown','record','stop','stopLabel','preview','offset','offsetValue','save','saveIcon','saveSpinner','saveLabel','again','againLabel','status','statusText'].map(id => [id, $(id)]));
+const ui = Object.fromEntries(['song','songName','songStartOffset','startOffsetValue','startTicks','demo','cameraSpace','photo','photoIcon','photoPreview','live','liveFrame','front','back','mirror','mirrorRow','resolution','fps','cameraActual','motionPermission','level','levelBar','countdown','record','stop','stopLabel','preview','offset','offsetValue','save','saveIcon','saveSpinner','saveLabel','again','againLabel','status','statusText'].map(id => [id, $(id)]));
 let stream, recorder, chunks = [], videoURL, songURL, songFile, videoBlob, songStart = 0, exporting = false, exportController;
 let previewSongBuffer, previewMusicSource;
 let audioContext, audioResume, audioRecovery, audioWatchdog, audioClockSample;
 let previewWaiting = false, syncNeedsAlignment = true, syncVersion = 0;
 let facing = 'environment', recordedMirrored = false, recordedSongOffset = 0, photoURL, inReview = false, songReady = false;
 let songIdentityReady = true, songId = null, songSelectionVersion = 0, pendingSongOffset = null;
-let startDelay = 0, startPending = false, countdownTimer, startGeneration = 0, levelEnabled = false;
+let startDelay = 0, startPending = false, countdownTimer, startGeneration = 0, levelEnabled = false, motionPermissionPending = false, motionPermissionDenied = false;
 const delayButtons = [...document.querySelectorAll('.delay-option')];
 const SETTINGS_KEY = 'recordance.settings.v1';
 let settings = { positions: {}, selectedSong: null };
@@ -269,17 +269,32 @@ function renderStartTicks() {
   if (!songReady || !Number.isFinite(duration) || duration <= 0) return;
   // Keep major marks about 56 pixels apart, with a shorter mark halfway.
   const width = Math.max(1, (ui.songStartOffset.clientWidth || 200) - 16);
-  const target = duration * 56 / width;
+  const target = duration * 64 / width;
   const steps = [2, 4, 10, 20, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200];
   let major = steps.find(step => step >= target) || steps[steps.length - 1];
   while (major < target) major *= 2;
   const half = major / 2;
-  for (let i = 1; i * half < duration; i++) {
+  const labelTime = value => {
+    const seconds = Math.floor(value);
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  };
+  const addTick = (time, majorTick, edge = '') => {
     const tick = document.createElement('span');
-    tick.className = i % 2 === 0 ? 'start-tick major' : 'start-tick';
-    tick.style.left = `${i * half / duration * 100}%`;
+    tick.className = `start-tick${majorTick ? ' major' : ''}${edge ? ` ${edge}` : ''}`;
+    tick.style.left = `${time / duration * 100}%`;
+    if (majorTick) {
+      const label = document.createElement('span'); label.className = 'tick-time'; label.textContent = labelTime(time);
+      tick.append(label);
+    }
     ui.startTicks.append(tick);
+  };
+  addTick(0, true, 'first');
+  for (let i = 1; i * half < duration; i++) {
+    const time = i * half;
+    // The endpoint label takes precedence over a neighbouring major label.
+    addTick(time, i % 2 === 0 && (duration - time) / duration * width >= 40);
   }
+  addTick(duration, true, 'last');
 }
 if (window.ResizeObserver) new ResizeObserver(renderStartTicks).observe(ui.songStartOffset);
 else window.addEventListener('resize', renderStartTicks);
@@ -331,8 +346,10 @@ async function startCamera() {
     ready(); message('');
   } catch (e) { stream = null; ready(); error(e); }
 }
-// Motion permission still requires a user gesture in iOS; camera permission does not.
-document.addEventListener('pointerdown', () => { void enableLevel(); }, { once: true });
+// A touch pointerdown is too early for transient activation on iOS. Use click,
+// and keep an explicit retry button if permission was denied or could not open.
+document.addEventListener('click', event => { if (event.target !== ui.motionPermission) void enableLevel(); }, { capture: true });
+ui.motionPermission.onclick = () => enableLevel(true);
 async function setFacing(next) {
   if (next === facing) return;
   facing = next; updateCameraControls(); saveSettings();
@@ -358,22 +375,35 @@ function onOrientation(event) {
   ui.level.classList.toggle('is-level', Math.abs(angle) < 2);
   ui.level.setAttribute('aria-label', `Camera level: ${Math.round(angle)} degrees`);
 }
-async function enableLevel() {
-  if (levelEnabled || !window.DeviceOrientationEvent) return;
+async function enableLevel(interactive = false) {
+  const orientation = window.DeviceOrientationEvent;
+  if (levelEnabled || motionPermissionPending || !orientation || (motionPermissionDenied && !interactive)) return;
+  motionPermissionPending = true;
   try {
-    if (typeof DeviceOrientationEvent.requestPermission === 'function' && await DeviceOrientationEvent.requestPermission() !== 'granted') return;
-    levelEnabled = true;
+    if (typeof orientation.requestPermission === 'function') {
+      const permission = await orientation.requestPermission();
+      if (permission !== 'granted') {
+        motionPermissionDenied = true; ui.motionPermission.hidden = false;
+        if (interactive) message('Allow Motion & Orientation access in your browser settings, then try Enable level again.');
+        return;
+      }
+    }
+    levelEnabled = true; motionPermissionDenied = false; ui.motionPermission.hidden = true;
     window.addEventListener('deviceorientation', onOrientation);
-  } catch {
-    // Motion is optional; camera and recording still work if permission is denied.
-  }
+  } catch (e) {
+    ui.motionPermission.hidden = false;
+    if (interactive) message('Motion permission could not open. Tap Enable level to try again.');
+    console.warn('Motion permission failed:', e);
+  } finally { motionPermissionPending = false; }
 }
+if (window.DeviceOrientationEvent?.requestPermission) ui.motionPermission.hidden = false;
+else void enableLevel();
 delayButtons.forEach(button => button.onclick = () => {
   startDelay = Number(button.dataset.delay); saveSettings();
   delayButtons.forEach(item => item.setAttribute('aria-pressed', String(item === button)));
 });
 function lockRecordingControls(locked) {
-  ui.front.disabled = ui.back.disabled = ui.mirror.disabled = ui.resolution.disabled = ui.fps.disabled = ui.song.disabled = ui.photo.disabled = locked;
+  ui.front.disabled = ui.back.disabled = ui.mirror.disabled = ui.resolution.disabled = ui.fps.disabled = ui.song.disabled = ui.photo.disabled = ui.motionPermission.disabled = locked;
   ui.songStartOffset.disabled = locked || !songReady || !songIdentityReady;
   ui.offset.disabled = ui.offsetValue.disabled = !inReview || exporting;
   delayButtons.forEach(button => { button.disabled = locked; });
@@ -382,6 +412,7 @@ function lockRecordingControls(locked) {
 function resetRecordingControls() {
   startPending = false; clearInterval(countdownTimer); countdownTimer = null;
   ui.countdown.hidden = true; ui.record.hidden = false; ui.stop.hidden = true; ui.stopLabel.textContent = 'Stop';
+  music.pause(); music.muted = false; music.volume = 1;
   lockRecordingControls(false); ready();
 }
 
@@ -430,16 +461,14 @@ ui.record.onclick = async () => {
     recordedSongOffset = Number(ui.songStartOffset.value);
     clearPhoto(); startPending = true; lockRecordingControls(true); ready();
     ui.record.hidden = true; ui.stop.hidden = false; ui.stopLabel.textContent = 'Cancel';
-    stopDemo(); retireAudioContext(); if (startDelay) await audioSetup();
+    stopDemo(); retireAudioContext();
+    // Unlock the song within this tap, but keep it inaudible for the WHOLE countdown.
+    // Unmuting immediately after pause can expose queued audio on the first iOS start.
+    music.pause(); music.currentTime = recordedSongOffset; music.muted = true; music.volume = 0;
+    const unlockMusic = recordedSongOffset < music.duration ? music.play() : Promise.resolve();
+    await Promise.all([unlockMusic, startDelay ? audioSetup() : Promise.resolve()]);
     if (generation !== startGeneration) return;
-    // Unlock playback inside the tap gesture before a delayed start on iOS.
     music.pause(); music.currentTime = recordedSongOffset;
-    if (recordedSongOffset < music.duration) {
-      music.muted = true;
-      try { await music.play(); } finally { music.pause(); music.muted = false; }
-    }
-    if (generation !== startGeneration) return;
-    music.currentTime = recordedSongOffset;
     const begin = async () => {
       if (generation !== startGeneration) return;
       try {
@@ -451,7 +480,7 @@ ui.record.onclick = async () => {
         recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
         recorder.onerror = e => error(e.error || new Error('Recording failed.'));
         recorder.onstop = async () => {
-          retireAudioContext(); music.pause(); if (diagnoseVideo) music.muted = true; resetRecordingControls();
+          retireAudioContext(); music.pause(); music.muted = false; music.volume = 1; if (diagnoseVideo) music.muted = true; resetRecordingControls();
           if (!chunks.length) { message('No video was recorded. Please try again.'); return; }
           if (videoURL) URL.revokeObjectURL(videoURL);
           const original = new Blob(chunks, { type: recorder.mimeType || 'video/mp4' });
@@ -463,7 +492,7 @@ ui.record.onclick = async () => {
           lockRecordingControls(true); ui.offset.disabled = false; ui.offsetValue.disabled = false;
           ui.save.disabled = ui.again.disabled = true; message('Preparing preview…');
           try {
-            const { preparePreview } = await import('/fast-export.js?v=35');
+            const { preparePreview } = await import('/fast-export.js?v=36');
             videoBlob = await preparePreview(original);
           } catch (e) {
             console.warn('Could not remux preview; using original recording.', e);
@@ -486,6 +515,7 @@ ui.record.onclick = async () => {
         recorder.start(); const recordingStart = performance.now();
         startPending = false; ui.stopLabel.textContent = 'Stop'; message('');
         if (recordedSongOffset < music.duration) {
+          music.muted = false; music.volume = 1;
           await music.play();
           songStart = (performance.now() - recordingStart) / 1000 - Math.max(0, music.currentTime - recordedSongOffset);
           if (recorder.state !== 'recording') music.pause();
@@ -532,7 +562,7 @@ ui.photo.onclick = async () => {
 };
 
 ui.stop.onclick = () => {
-  if (startPending) { ++startGeneration; music.pause(); music.muted = false; resetRecordingControls(); message('Countdown cancelled.'); }
+  if (startPending) { ++startGeneration; music.pause(); music.muted = false; music.volume = 1; resetRecordingControls(); message('Countdown cancelled.'); }
   else if (recorder?.state === 'recording') recorder.stop();
 };
 // Run while the Play action still carries user activation on iOS.
@@ -579,7 +609,7 @@ ui.save.onclick = async () => {
     exporting = true; exportController = new AbortController(); updateSaveControls(); message('');
     ui.preview.pause();
     if (!videoBlob || !songFile || !Number.isFinite(ui.preview.duration) || !ui.preview.duration) throw new Error('Video is not ready to save yet.');
-    const { exportRecording } = await import('/fast-export.js?v=35');
+    const { exportRecording } = await import('/fast-export.js?v=36');
     const blob = await exportRecording({ video: videoBlob, song: songFile, songBuffer: previewSongBuffer, duration: ui.preview.duration, delay: songStart + offset(), startOffset: recordedSongOffset, mirrored: recordedMirrored, onProgress: percent => { if (!exportController.signal.aborted) ui.saveLabel.textContent = `${percent}%`; }, signal: exportController.signal });
     exportController.signal.throwIfAborted();
     if (!blob.size) throw new Error('The exported video is empty.');
@@ -593,4 +623,4 @@ ui.save.onclick = async () => {
 };
 format();
 void startCamera();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=35').catch(console.warn);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=36').catch(console.warn);
