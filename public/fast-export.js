@@ -35452,7 +35452,7 @@ async function exportRecording({ video, song, songBuffer: decodedSong, duration,
     throw new Error("Fast export needs AAC encoding and WebCodecs. Update iOS and Safari to version 26 or later.");
   }
   signal?.throwIfAborted();
-  const context = new AudioContext();
+  const context = new OfflineAudioContext(1, 1, decodedSong?.sampleRate || 48e3);
   let input, output, conversion, cancelPromise;
   const cancel = () => {
     cancelPromise = Promise.allSettled([conversion?.cancel(), output?.cancel()]);
@@ -35507,7 +35507,6 @@ async function exportRecording({ video, song, songBuffer: decodedSong, duration,
       });
     }
     input?.dispose();
-    await context.close();
   }
 }
 async function preparePreview(video) {

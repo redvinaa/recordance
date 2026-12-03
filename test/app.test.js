@@ -5,8 +5,20 @@ import { readFileSync } from 'node:fs';
 
 const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
 const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-function app(exportRecording = async () => new Blob(['video'])) {
-  const elements = new Map();
+function app(exportRecording = async () => new Blob(['video']), { getUserMedia } = {}) {
+  const elements = new Map(), intervals = new Map(), timeouts = new Map(), events = new Map();
+  const contexts = [], sessionTypes = []; let wallTime = 0, timerId = 0;
+  const target = name => ({ addEventListener(type, handler) {
+    const key = `${name}:${type}`; events.set(key, [...(events.get(key) || []), handler]);
+  } });
+  const audioSession = { ...target('audioSession'), state: 'active',
+    get type() { return sessionTypes.at(-1) || 'auto'; }, set type(value) { sessionTypes.push(value); } };
+  class FakeAudioContext {
+    constructor() { this.state = 'running'; this.currentTime = 0; this.outputLatency = 0; contexts.push(this); }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+    createBufferSource() { return { playbackRate: {}, connect() {}, disconnect() {}, stop() { this.stopped = true; }, start(when, offset) { this.when = when; this.offset = offset; } }; }
+  }
   class Element {
     constructor() { this.value = '0'; this.paused = true; this.currentTime = 0; this.duration = 60; this.readyState = 4; this.attributes = {}; this.classList = { add() {}, remove() {}, toggle() {} }; }
     setAttribute(name, value) { this.attributes[name] = value; }
@@ -21,21 +33,30 @@ function app(exportRecording = async () => new Blob(['video'])) {
     remove() {}
   }
   for (const match of html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/g)) {
-    const el = new Element(); el.disabled = /\bdisabled\b/.test(match[0]); el.hidden = /\bhidden\b/.test(match[0]); elements.set(match[1], el);
+    const el = new Element(); el.disabled = /\bdisabled\b/.test(match[0]); el.hidden = /\shidden(?:[\s=>])/.test(match[0]); elements.set(match[1], el);
   }
   const frames = new Map(); let frame = 0;
   const context = vm.createContext({
-    document: { getElementById: id => elements.get(id), querySelectorAll: () => [], createElement: () => new Element(), body: new Element() },
-    window: { addEventListener() {} }, navigator: {}, localStorage: { getItem() { return null; }, setItem() {} },
-    Audio: Element, Blob, AbortController, URL, console: { ...console, error() {} }, performance, setTimeout: () => 0,
+    document: { ...target('document'), hidden: false, getElementById: id => elements.get(id), querySelectorAll: () => [], createElement: () => new Element(), body: new Element() },
+    window: target('window'), navigator: { audioSession, mediaDevices: { ...target('devices'), ...(getUserMedia && { getUserMedia }) } }, localStorage: { getItem() { return null; }, setItem() {} },
+    Audio: Element, AudioContext: FakeAudioContext, Blob, AbortController, URL, console: { ...console, error() {}, warn() {} }, performance: { now: () => wallTime },
+    setTimeout: callback => { timeouts.set(++timerId, callback); return timerId; }, clearTimeout: id => timeouts.delete(id),
+    setInterval: callback => { intervals.set(++timerId, callback); return timerId; }, clearInterval: id => intervals.delete(id),
     requestAnimationFrame: callback => { frames.set(++frame, callback); return frame; }, cancelAnimationFrame: id => frames.delete(id),
     loadExporter: async () => ({ exportRecording }),
   });
   // Replace only the module loader; all application handlers run unchanged.
   vm.runInContext(source.replaceAll(/import\('\/fast-export\.js\?v=\d+'\)/g, 'loadExporter()'), context);
   const run = code => vm.runInContext(code, context);
-  const review = () => run("inReview = true; videoBlob = new Blob(['take']); songFile = new Blob(['song']); recordedSongOffset = 10; songStart = 0;     previewSongBuffer = { duration: 60 };     audioContext = { state: 'running', currentTime: 0, outputLatency: 0,       createBufferSource() { return { playbackRate: {}, connect() {}, disconnect() {}, stop() { this.stopped = true; }, start(when, offset) { this.when = when; this.offset = offset; } }; } };     lockRecordingControls(true);");
-  return { elements, run, review, nextFrame() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); } };
+  const review = () => run(`inReview = true; videoBlob = new Blob(['take']); songFile = new Blob(['song']);
+    recordedSongOffset = 10; songStart = 0; previewSongBuffer = { duration: 180 };
+    audioContext = new AudioContext(); lockRecordingControls(true);`);
+  return { elements, run, review, contexts, sessionTypes,
+    fire(name, type) { for (const handler of events.get(`${name}:${type}`) || []) handler(); },
+    advance(ms) { wallTime += ms; for (const callback of [...intervals.values()]) callback(); },
+    expireTimeouts() { for (const callback of [...timeouts.values()]) callback(); },
+    nextFrame() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); } };
+
 }
 
 test('positive timing delays playback, negative advances it, including fine adjustments', async () => {
@@ -58,7 +79,7 @@ test('decoded music is scheduled after positive delay and stopped on pause', () 
   a.run('ui.preview.currentTime = 1.02; sync();');
   assert.ok(Math.abs(a.run('previewMusicSource.offset') - 10.02) < 1e-9);
   a.run('ui.preview.pause();');
-  assert.equal(a.run('previewMusicSource'), null);
+  assert.equal(a.run('previewMusicSource == null'), true);
 });
 
 test('timing is unavailable before review, during recording and while saving', () => {
@@ -159,4 +180,114 @@ test('decoded preview compensates audio output latency and schedules delayed sta
   assert.equal(a.run('start.offset'), 10);
   a.run('ui.preview.currentTime = 2; sync(true);');
   assert.ok(Math.abs(a.run('start.offset') - 11.58) < 1e-9);
+});
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('Play after a long idle recording creates a fresh output context at the current video time', async () => {
+  const a = app(); a.review();
+  const stale = a.run('audioContext');
+  a.advance(70000);
+  a.run('ui.preview.currentTime = 70; ui.preview.paused = false; ui.preview.onplay();');
+  await settle();
+  assert.equal(stale.state, 'closed');
+  assert.notEqual(a.run('audioContext'), stale);
+  assert.equal(a.run('previewMusicSource.offset'), 80);
+  assert.equal(a.sessionTypes.at(-1), 'playback');
+});
+
+test('switching outputs rebuilds playback repeatedly without saving or reconnecting AirPods', async () => {
+  const a = app(); a.review();
+  a.run('ui.preview.paused = false; ui.preview.currentTime = 45; sync();');
+  for (const position of [46, 47, 48]) {
+    const old = a.run('audioContext'), source = a.run('previewMusicSource');
+    a.run(`ui.preview.currentTime = ${position};`);
+    a.fire('devices', 'devicechange'); await settle();
+    assert.equal(old.state, 'closed'); assert.equal(source.stopped, true);
+    assert.notEqual(a.run('audioContext'), old);
+    assert.equal(a.run('previewMusicSource.offset'), position + 10);
+    assert.equal(a.elements.get('preview').paused, false);
+  }
+  assert.ok(a.sessionTypes.includes('auto'));
+  assert.equal(a.sessionTypes.at(-1), 'playback');
+});
+
+test('output changes while paused never start playback and the next Play uses the new route', async () => {
+  const a = app(); a.review();
+  a.fire('devices', 'devicechange'); await settle();
+  assert.equal(a.run('audioContext'), null);
+  assert.equal(a.run('previewMusicSource'), undefined);
+  assert.equal(a.elements.get('preview').paused, true);
+  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
+  assert.ok(a.run('previewMusicSource'));
+});
+
+test('watchdog replaces a frozen render clock even when the context reports running', async () => {
+  const a = app(); a.review();
+  a.run('ui.preview.paused = false; sync();'); const old = a.run('audioContext');
+  a.advance(500); a.advance(1100); await settle();
+  assert.equal(old.state, 'closed'); assert.notEqual(a.run('audioContext'), old);
+  const healthy = a.run('audioContext');
+  a.advance(500); a.run('audioContext.currentTime += 1.1;'); a.advance(1100); await settle();
+  assert.equal(a.run('audioContext'), healthy);
+});
+
+test('an interruption that resume cannot clear pauses with a retry instead of looping silently', async () => {
+  const a = app(); a.review();
+  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
+  a.run(`globalThis.resumeCalls = 0;
+    audioContext.resume = () => { resumeCalls++; return Promise.resolve(); };
+    audioContext.state = 'interrupted'; audioContext.onstatechange();`);
+  await settle();
+  assert.equal(a.run('resumeCalls'), 1);
+  assert.equal(a.elements.get('preview').paused, true);
+  assert.match(a.elements.get('statusText').textContent, /Tap Play/);
+  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
+  assert.ok(a.run('previewMusicSource'));
+});
+
+test('backgrounding stops the old source and returning resynchronizes an active review', async () => {
+  const a = app(); a.review();
+  a.run('ui.preview.paused = false; sync();'); const old = a.run('audioContext');
+  a.run('document.hidden = true;'); a.fire('document', 'visibilitychange');
+  assert.equal(a.run('previewMusicSource'), null);
+  a.run('ui.preview.currentTime = 20; document.hidden = false;'); a.fire('document', 'visibilitychange'); await settle();
+  assert.equal(old.state, 'closed');
+  assert.equal(a.run('previewMusicSource.offset'), 30);
+  const current = a.run('audioContext'); a.fire('audioSession', 'statechange'); await settle();
+  assert.equal(a.run('audioContext'), current, 'our own session activation must not trigger a recovery loop');
+});
+
+test('pausing during a pending resume prevents late audio from restarting', async () => {
+  const a = app(); a.review();
+  a.run(`ui.preview.paused = false;
+    audioContext.state = 'suspended';
+    audioContext.resume = () => new Promise(resolve => { globalThis.finishResume = () => { audioContext.state = 'running'; resolve(); }; });
+    sync(); ui.preview.pause(); finishResume();`);
+  await settle();
+  assert.equal(a.run('previewMusicSource == null'), true);
+});
+
+
+test('opening the app requests camera access without pressing a camera button', async () => {
+  const requests = [], camera = { getTracks: () => [], getVideoTracks: () => [{ getSettings: () => ({ width: 640, height: 480 }) }] };
+  const a = app(undefined, { getUserMedia: constraints => { requests.push(constraints); return Promise.resolve(camera); } });
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].audio, false);
+  await settle();
+  assert.equal(a.elements.get('live').srcObject, camera);
+  assert.equal(a.elements.has('camera'), false);
+  assert.equal(a.elements.get('cameraSpace').hidden, false);
+});
+
+test('a resume promise that never resolves times out and leaves Play available for recovery', async () => {
+  const a = app(); a.review();
+  a.run(`ui.preview.paused = false; audioContext.state = 'suspended';
+    audioContext.resume = () => new Promise(() => {}); sync();`);
+  a.expireTimeouts(); await settle();
+  assert.equal(a.elements.get('preview').paused, true);
+  assert.equal(a.run('audioRecovery'), null);
+  assert.match(a.elements.get('statusText').textContent, /Tap Play/);
+  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
+  assert.ok(a.run('previewMusicSource'));
 });

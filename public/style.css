@@ -45,3 +45,5 @@ html,body{height:100%;overflow:hidden;overscroll-behavior:none}main{height:100dv
 @media(prefers-reduced-motion:reduce){.save-spinner{animation:none}}
 .timing-row .timing-reset{flex-basis:100px;width:100px}
 .timing-row:has(input:disabled){opacity:.45}
+
+.actions .camera-space{flex:1;min-width:0}.actions .camera-space[hidden]{display:none}
