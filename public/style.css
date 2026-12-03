@@ -50,6 +50,16 @@ html,body{height:100%;overflow:hidden;overscroll-behavior:none}main{height:100dv
 
 .start-offset-row{min-height:48px;padding-bottom:13px}
 .start-tick .tick-time{position:absolute;top:8px;left:50%;transform:translateX(-50%);white-space:nowrap;font-size:9px;line-height:11px;color:#777582;font-variant-numeric:tabular-nums}
-.start-tick.first .tick-time{left:0;transform:none}.start-tick.last .tick-time{left:auto;right:0;transform:none}
+
 .motion-permission{position:absolute;top:8px;right:8px;z-index:2;border:0;border-radius:8px;padding:8px 10px;background:#f2f1f7;color:#6551b5;font-size:12px;min-height:36px}
 .motion-permission[hidden],.reviewing .motion-permission,.has-photo .motion-permission{display:none}
+
+/* Keep the thumb radius and ruler inset identical in Safari, Chrome and Firefox. */
+#songStartOffset{-webkit-appearance:none;appearance:none;height:28px;padding:0;border:0;background:transparent}
+#songStartOffset::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:#dedde3}
+#songStartOffset::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:16px;height:16px;margin-top:-6px;border:0;border-radius:50%;background:#6551b5}
+#songStartOffset::-moz-range-track{height:4px;border:0;border-radius:2px;background:#dedde3}
+#songStartOffset::-moz-range-thumb{width:16px;height:16px;border:0;border-radius:50%;background:#6551b5}
+#songStartOffset:disabled{opacity:.4}
+.start-ticks{top:calc(50% + 10px)}
+.start-tick{transform:translateX(-50%)}

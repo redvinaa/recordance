@@ -252,10 +252,10 @@ ui.demo.onclick = async () => {
 };
 music.addEventListener('ended', () => { if (demoPlaying) stopDemo(); });
 function formatSongTime(value) {
-  const total = Math.floor(value), hours = Math.floor(total / 3600);
-  const minutes = Math.floor(total / 60) % 60, seconds = total % 60;
-  return [hours ? `${hours}h` : '', minutes ? `${minutes}m` : '', `${seconds}s`].filter(Boolean).join(' ');
+  const total = Math.max(0, Math.floor(Number(value) || 0));
+  return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`;
 }
+
 function updateSongDuration() {
   const duration = music.duration;
   if (!songFile || !Number.isFinite(duration) || duration <= 0) return;
@@ -274,16 +274,12 @@ function renderStartTicks() {
   let major = steps.find(step => step >= target) || steps[steps.length - 1];
   while (major < target) major *= 2;
   const half = major / 2;
-  const labelTime = value => {
-    const seconds = Math.floor(value);
-    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-  };
   const addTick = (time, majorTick, edge = '') => {
     const tick = document.createElement('span');
     tick.className = `start-tick${majorTick ? ' major' : ''}${edge ? ` ${edge}` : ''}`;
     tick.style.left = `${time / duration * 100}%`;
     if (majorTick) {
-      const label = document.createElement('span'); label.className = 'tick-time'; label.textContent = labelTime(time);
+      const label = document.createElement('span'); label.className = 'tick-time'; label.textContent = formatSongTime(time);
       tick.append(label);
     }
     ui.startTicks.append(tick);
@@ -313,7 +309,7 @@ function selectSong(file, restored = null) {
   songReady = false; songIdentityReady = Boolean(restored); songId = restored?.id ?? null;
   pendingSongOffset = restored?.startOffset ?? null;
   ui.songStartOffset.disabled = true; ui.demo.disabled = true;
-  ui.songStartOffset.value = '0'; ui.songStartOffset.max = '0'; ui.startOffsetValue.textContent = '0s'; ui.startTicks.replaceChildren();
+  ui.songStartOffset.value = '0'; ui.songStartOffset.max = '0'; ui.startOffsetValue.textContent = '0:00'; ui.startTicks.replaceChildren();
   songFile = file; songURL = URL.createObjectURL(file); music.src = songURL;
   ui.songName.textContent = file.name; ready(); message('');
   if (!restored) { settings.selectedSong = null; saveSettings(); void rememberSong(file, version); }
@@ -492,7 +488,7 @@ ui.record.onclick = async () => {
           lockRecordingControls(true); ui.offset.disabled = false; ui.offsetValue.disabled = false;
           ui.save.disabled = ui.again.disabled = true; message('Preparing preview…');
           try {
-            const { preparePreview } = await import('/fast-export.js?v=36');
+            const { preparePreview } = await import('/fast-export.js?v=37');
             videoBlob = await preparePreview(original);
           } catch (e) {
             console.warn('Could not remux preview; using original recording.', e);
@@ -609,7 +605,7 @@ ui.save.onclick = async () => {
     exporting = true; exportController = new AbortController(); updateSaveControls(); message('');
     ui.preview.pause();
     if (!videoBlob || !songFile || !Number.isFinite(ui.preview.duration) || !ui.preview.duration) throw new Error('Video is not ready to save yet.');
-    const { exportRecording } = await import('/fast-export.js?v=36');
+    const { exportRecording } = await import('/fast-export.js?v=37');
     const blob = await exportRecording({ video: videoBlob, song: songFile, songBuffer: previewSongBuffer, duration: ui.preview.duration, delay: songStart + offset(), startOffset: recordedSongOffset, mirrored: recordedMirrored, onProgress: percent => { if (!exportController.signal.aborted) ui.saveLabel.textContent = `${percent}%`; }, signal: exportController.signal });
     exportController.signal.throwIfAborted();
     if (!blob.size) throw new Error('The exported video is empty.');
@@ -623,4 +619,4 @@ ui.save.onclick = async () => {
 };
 format();
 void startCamera();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=36').catch(console.warn);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=37').catch(console.warn);
