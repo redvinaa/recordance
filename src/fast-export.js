@@ -2,7 +2,7 @@ import { ALL_FORMATS, AudioBufferSource, BlobSource, BufferTarget, Conversion, I
 import { copyTimedAudio } from './audio-timing.js';
 
 /** Assemble audio and the recorded video without waiting for playback. */
-export async function exportRecording({ video, song, songBuffer: decodedSong, duration, delay, startOffset = 0, mirrored, onProgress, signal }) {
+export async function exportRecording({ video, song, songBuffer: decodedSong, duration, delay, startOffset = 0, mirrored, copyVideo = false, onProgress = () => {}, signal }) {
   signal?.throwIfAborted();
   if (!window.AudioEncoder || !window.VideoDecoder || !(await canEncodeAudio('aac'))) {
     throw new Error('Fast export needs AAC encoding and WebCodecs. Update iOS and Safari to version 26 or later.');
@@ -19,11 +19,13 @@ export async function exportRecording({ video, song, songBuffer: decodedSong, du
     signal?.throwIfAborted();
     input = new Input({ formats: ALL_FORMATS, source: new BlobSource(video) });
     const target = new BufferTarget();
-    output = new Output({ format: new Mp4OutputFormat(), target });
+    output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target });
+    duration ??= await input.computeDuration();
+    if (!Number.isFinite(duration) || duration <= 0) throw new Error('The recording has no playable duration.');
     conversion = await Conversion.init({
       input, output, composable: true,
       audio: { discard: true },
-      video: { flip: mirrored, allowTransformationMetadata: !mirrored, codec: 'avc', quality: QUALITY_HIGH },
+      ...(copyVideo ? { copy: { mode: 'forced' } } : { video: { flip: mirrored, allowTransformationMetadata: !mirrored, codec: 'avc', quality: QUALITY_HIGH } }),
     });
     signal?.throwIfAborted();
     if (!conversion.isValid || !conversion.utilizedTracks.length) throw new Error('This recording format cannot be exported on this device.');
@@ -61,18 +63,30 @@ export async function exportRecording({ video, song, songBuffer: decodedSong, du
   }
 }
 
-/** Make a seekable MP4 preview without decoding or re-encoding the video. */
-export async function preparePreview(video) {
+/** Save the reviewed file. Mirroring changes only the picture, copying its audio. */
+export async function saveRecording({ video, mirrored, onProgress = () => {}, signal }) {
+  signal?.throwIfAborted();
+  if (!mirrored) { onProgress(100); return video; }
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(video) });
+  let conversion;
+  const cancel = () => { void conversion?.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
     const target = new BufferTarget();
     const output = new Output({ format: new Mp4OutputFormat({ fastStart: 'in-memory' }), target });
-    const conversion = await Conversion.init({ input, output, audio: { discard: true }, copy: { mode: 'forced' } });
-    if (!conversion.isValid || !conversion.utilizedTracks.length) throw new Error('Recording cannot be remuxed for preview.');
+    conversion = await Conversion.init({ input, output,
+      video: { flip: true, allowTransformationMetadata: false, codec: 'avc', quality: QUALITY_HIGH },
+      audio: { forceTranscode: false },
+    });
+    signal?.throwIfAborted();
+    if (!conversion.isValid || !conversion.utilizedTracks.length) throw new Error('This recording cannot be mirrored on this device.');
+    conversion.onProgress = progress => onProgress(Math.round(progress * 100));
     await conversion.execute();
-    if (!target.buffer?.byteLength) throw new Error('The prepared preview is empty.');
+    signal?.throwIfAborted();
     return new Blob([target.buffer], { type: 'video/mp4' });
   } finally {
+    signal?.removeEventListener('abort', cancel);
+    if (signal?.aborted && conversion && conversion.state !== 'canceled' && conversion.state !== 'done') await conversion.cancel().catch(() => {});
     input.dispose();
   }
 }

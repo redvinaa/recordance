@@ -1,11 +1,9 @@
 const $ = id => document.getElementById(id);
-// A video-only preview isolates iOS fullscreen playback from the separate song player.
-const diagnoseVideo = typeof location !== 'undefined' && new URLSearchParams(location.search).get('diagnose') === 'video';
 const ui = Object.fromEntries(['song','songName','songStartOffset','startOffsetValue','startTicks','demo','cameraSpace','photo','photoIcon','photoPreview','live','liveFrame','front','back','mirror','mirrorRow','resolution','fps','cameraActual','motionPermission','level','levelBar','countdown','record','stop','stopLabel','preview','offset','offsetValue','save','saveIcon','saveSpinner','saveLabel','again','againLabel','status','statusText'].map(id => [id, $(id)]));
 let stream, recorder, chunks = [], videoURL, songURL, songFile, videoBlob, songStart = 0, exporting = false, exportController;
-let previewSongBuffer, previewMusicSource, recordingMusicSource, songBufferPromise;
-let audioContext, audioResume, audioRecovery, audioWatchdog, audioClockSample;
-let previewWaiting = false, syncNeedsAlignment = true, syncVersion = 0;
+let previewSongBuffer, recordingMusicSource, songBufferPromise;
+let audioContext, audioResume;
+let reviewBlob, reviewController, reviewTimer, reviewVersion = 0, reviewPending = false, reviewPosition = 0, reviewResume = false;
 let facing = 'environment', recordedMirrored = false, recordedSongOffset = 0, photoURL, inReview = false, songReady = false;
 let songIdentityReady = true, songId = null, songSelectionVersion = 0, pendingSongOffset = null;
 let startDelay = 0, startPending = false, countdownTimer, startGeneration = 0, levelEnabled = false, motionPermissionPending = false, motionPermissionDenied = false;
@@ -95,29 +93,22 @@ const format = () => {
 };
 function ready() { ui.record.disabled = !stream || !songReady || !songIdentityReady || startPending || recorder?.state === 'recording'; ui.photo.disabled = !stream || startPending || inReview || recorder?.state === 'recording'; }
 function error(e) { console.error(e); message(e?.message || String(e)); }
-function configurePlaybackSession(reset = false) {
+function configurePlaybackSession() {
   // Web Audio otherwise uses an ambient session on iOS, which can stay muted
-  // after a route change. Changing the type also refreshes WebKit's cached category.
+  // after a route change. Native review playback owns its embedded audio track.
   try {
     if (navigator.audioSession) {
-      if (reset) navigator.audioSession.type = 'auto';
       navigator.audioSession.type = 'playback';
     }
   } catch { /* Older browsers choose the audio session themselves. */ }
-}
-function stopPreviewMusic() {
-  if (previewMusicSource) { previewMusicSource.stop(); previewMusicSource.disconnect(); previewMusicSource = null; }
-}
-function stopAudioWatchdog() {
-  clearInterval(audioWatchdog); audioWatchdog = null; audioClockSample = null;
 }
 function stopRecordingMusic() {
   if (recordingMusicSource) { recordingMusicSource.stop(); recordingMusicSource.disconnect(); recordingMusicSource = null; }
 }
 function retireAudioContext() {
-  stopRecordingMusic(); stopPreviewMusic(); stopAudioWatchdog();
+  stopRecordingMusic();
   const context = audioContext;
-  audioContext = null; audioResume = null; ++syncVersion; syncNeedsAlignment = true;
+  audioContext = null; audioResume = null;
   if (context) {
     context.onstatechange = null; context.onsinkchange = null;
     if (context.state !== 'closed') void context.close().catch(console.warn);
@@ -127,15 +118,7 @@ async function audioSetup() {
   configurePlaybackSession();
   if (audioContext?.state === 'closed') retireAudioContext();
   if (!audioContext) {
-    const context = audioContext = new AudioContext({ latencyHint: 'interactive' });
-    context.onstatechange = () => {
-      if (context !== audioContext) return;
-      if (context.state !== 'running') {
-        stopPreviewMusic(); syncNeedsAlignment = true;
-        if (context.state !== 'closed') void recoverPreviewAudio();
-      } else if (syncNeedsAlignment && !audioRecovery) sync();
-    };
-    context.onsinkchange = () => { if (context === audioContext) void recoverPreviewAudio(true); };
+    audioContext = new AudioContext({ latencyHint: 'interactive' });
   }
   const context = audioContext;
   if (context.state !== 'running') {
@@ -155,66 +138,6 @@ async function audioSetup() {
   if (context.state !== 'running') throw new Error('Audio output is interrupted.');
   return context;
 }
-function stopSync() {
-  stopPreviewMusic(); stopAudioWatchdog();
-  ++syncVersion; syncNeedsAlignment = true;
-  music.pause();
-}
-function reviewIsPlaying() {
-  return inReview && !exporting && !document.hidden && !ui.preview.paused && !ui.preview.ended;
-}
-function recoverPreviewAudio(rebuild = false) {
-  if (!inReview || exporting || document.hidden) return Promise.resolve();
-  if (!reviewIsPlaying()) {
-    // Forget the previous output route even when the video is paused.
-    if (rebuild) { retireAudioContext(); configurePlaybackSession(true); }
-    return Promise.resolve();
-  }
-  if (audioRecovery?.version === syncVersion) return audioRecovery.promise;
-  if (rebuild) retireAudioContext();
-  stopPreviewMusic(); syncNeedsAlignment = true; audioClockSample = null;
-  configurePlaybackSession(true);
-  const recovery = { version: syncVersion };
-  audioRecovery = recovery;
-  recovery.promise = audioSetup().then(context => {
-    if (context && recovery.version === syncVersion && reviewIsPlaying() && !previewWaiting) sync();
-  }).catch(e => {
-    if (recovery.version !== syncVersion || !reviewIsPlaying()) return;
-    ui.preview.pause();
-    console.warn('Audio output recovery failed:', e);
-    message('Audio was interrupted. Tap Play to resume.');
-  }).finally(() => { if (audioRecovery === recovery) audioRecovery = null; });
-  return recovery.promise;
-}
-function startAudioWatchdog() {
-  if (audioWatchdog) return;
-  audioWatchdog = setInterval(() => {
-    if (!reviewIsPlaying() || previewWaiting) { audioClockSample = null; return; }
-    const context = audioContext, now = performance.now();
-    if (!context || context.state !== 'running') { void recoverPreviewAudio(true); return; }
-    if (!audioClockSample || audioClockSample.context !== context) {
-      audioClockSample = { context, time: context.currentTime, wallTime: now };
-    } else if (now - audioClockSample.wallTime >= 1000) {
-      // Some iOS failures report "running" even though the render clock is frozen.
-      if (context.currentTime <= audioClockSample.time + 0.001) void recoverPreviewAudio(true);
-      else audioClockSample = { context, time: context.currentTime, wallTime: now };
-    }
-  }, 500);
-}
-navigator.mediaDevices?.addEventListener?.('devicechange', () => { void recoverPreviewAudio(true); });
-let audioSessionInterrupted = false;
-navigator.audioSession?.addEventListener?.('statechange', () => {
-  const wasInterrupted = audioSessionInterrupted;
-  audioSessionInterrupted = navigator.audioSession.state === 'interrupted';
-  if (audioSessionInterrupted) { stopPreviewMusic(); syncNeedsAlignment = true; }
-  else if (wasInterrupted) void recoverPreviewAudio(true);
-});
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { stopPreviewMusic(); stopAudioWatchdog(); ++syncVersion; syncNeedsAlignment = true; }
-  else void recoverPreviewAudio(true);
-});
-window.addEventListener('focus', () => { void recoverPreviewAudio(true); });
-window.addEventListener('pageshow', () => { void recoverPreviewAudio(true); });
 function audioOutputLatency(context) {
   // The audio render clock runs ahead of the sound reaching the output device.
   const stamp = context.getOutputTimestamp?.();
@@ -229,26 +152,59 @@ function getSongBuffer() {
   }
   return songBufferPromise;
 }
-// Schedule decoded samples instead of seeking a second media element. That element's
-// startup/seek latency can be larger than a small adjustment such as +35 ms.
-function syncDecodedMusic() {
-  stopPreviewMusic();
-  if (!audioContext || audioContext.state !== 'running') { void recoverPreviewAudio(); return; }
-  const rate = ui.preview.playbackRate || 1;
-  const latency = audioOutputLatency(audioContext);
-  const elapsed = ui.preview.currentTime - songStart - offset() + latency * rate;
-  const target = recordedSongOffset + Math.max(0, elapsed);
-  if (target >= previewSongBuffer.duration) return;
-  const source = audioContext.createBufferSource();
-  source.buffer = previewSongBuffer; source.playbackRate.value = rate;
-  source.connect(audioContext.destination);
-  source.start(audioContext.currentTime + Math.max(0, -elapsed) / rate, target);
-  previewMusicSource = source; syncNeedsAlignment = false; startAudioWatchdog();
+// Preview and download share an embedded soundtrack and the media element's clock.
+// A timing change copies the original video and replaces only its audio track.
+function cancelReview() {
+  clearTimeout(reviewTimer); reviewTimer = null;
+  ++reviewVersion; reviewController?.abort(); reviewController = null;
 }
-// Align only on play, seek, buffering recovery or a timing adjustment.
-function sync() {
-  if (diagnoseVideo || !previewSongBuffer || ui.preview.paused || ui.preview.seeking || previewWaiting) return;
-  syncDecodedMusic();
+function queueReview(immediate = false) {
+  if (!inReview || !videoBlob) return;
+  if (!reviewPending) {
+    reviewPosition = ui.preview.currentTime || 0;
+    reviewResume = !ui.preview.paused && !ui.preview.ended;
+  }
+  ui.preview.pause();
+  cancelReview();
+  reviewPending = true; reviewBlob = null;
+  ui.preview.controls = false;
+  updateSaveControls();
+  const version = reviewVersion;
+  const build = () => { reviewTimer = null; void prepareReview(version); };
+  if (immediate) build(); else reviewTimer = setTimeout(build, 180);
+}
+async function prepareReview(version) {
+  const controller = new AbortController(); reviewController = controller;
+  try {
+    const { exportRecording } = await import('/fast-export.js?v=40');
+    const blob = await exportRecording({ video: videoBlob, song: songFile, songBuffer: previewSongBuffer,
+      delay: songStart + offset(), startOffset: recordedSongOffset, copyVideo: true,
+      signal: controller.signal, onProgress: percent => {
+        if (version === reviewVersion) ui.saveLabel.textContent = `${percent}%`;
+      } });
+    controller.signal.throwIfAborted();
+    if (version !== reviewVersion || !inReview) return;
+    reviewBlob = blob;
+    const previousURL = videoURL;
+    videoURL = URL.createObjectURL(blob);
+    ui.preview.src = videoURL;
+    ui.preview.onloadedmetadata = () => {
+      if (version !== reviewVersion || !inReview) return;
+      ui.preview.currentTime = Math.min(reviewPosition, Math.max(0, ui.preview.duration - 0.001));
+      if (reviewResume) void ui.preview.play().catch(error);
+    };
+    ui.preview.load();
+    if (previousURL) URL.revokeObjectURL(previousURL);
+    message('');
+  } catch (e) {
+    if (!controller.signal.aborted && version === reviewVersion) error(e);
+  } finally {
+    if (version === reviewVersion) {
+      reviewController = null; reviewPending = false;
+      ui.preview.controls = !!reviewBlob;
+      updateSaveControls();
+    }
+  }
 }
 
 let demoPlaying = false;
@@ -490,7 +446,7 @@ ui.record.onclick = async () => {
         recorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
         recorder.onerror = e => error(e.error || new Error('Recording failed.'));
         recorder.onstop = async () => {
-          retireAudioContext(); music.pause(); music.muted = false; music.volume = 1; if (diagnoseVideo) music.muted = true; resetRecordingControls();
+          retireAudioContext(); music.pause(); music.muted = false; music.volume = 1; resetRecordingControls();
           if (!chunks.length) { message('No video was recorded. Please try again.'); return; }
           if (videoURL) URL.revokeObjectURL(videoURL);
           const original = new Blob(chunks, { type: recorder.mimeType || 'video/mp4' });
@@ -501,18 +457,11 @@ ui.record.onclick = async () => {
           ui.cameraSpace.hidden = true; ui.record.hidden = true; ui.save.hidden = false; ui.again.hidden = false;
           lockRecordingControls(true); ui.offset.disabled = false; ui.offsetValue.disabled = false;
           ui.save.disabled = ui.again.disabled = true; message('Preparing preview…');
-          try {
-            const { preparePreview } = await import('/fast-export.js?v=39');
-            videoBlob = await preparePreview(original);
-          } catch (e) {
-            console.warn('Could not remux preview; using original recording.', e);
-            videoBlob = original;
-          }
-          // Reuse the recording's exact samples; no second player clock or decode.
-          previewSongBuffer = recordingBuffer;
-          videoURL = URL.createObjectURL(videoBlob); ui.preview.src = videoURL;
-          ui.save.disabled = ui.again.disabled = false;
-          message(diagnoseVideo ? 'Diagnostic: preview plays without music.' : '');
+          videoBlob = original; previewSongBuffer = recordingBuffer;
+          reviewPending = false; reviewPosition = 0; reviewResume = false;
+          ui.preview.removeAttribute('src'); ui.preview.load();
+          ui.preview.currentTime = 0;
+          queueReview(true);
         };
         recorder.start(); const recordingStart = performance.now();
         startPending = false; ui.stopLabel.textContent = 'Stop'; message('');
@@ -570,28 +519,16 @@ ui.stop.onclick = () => {
   if (startPending) { ++startGeneration; retireAudioContext(); music.pause(); music.muted = false; music.volume = 1; resetRecordingControls(); message('Countdown cancelled.'); }
   else if (recorder?.state === 'recording') recorder.stop();
 };
-// Run while the Play action still carries user activation on iOS.
-ui.preview.onplay = () => { void recoverPreviewAudio(true); };
-ui.preview.onplaying = () => {
-  if (ui.preview.paused || ui.preview.seeking) return;
-  previewWaiting = false; if (syncNeedsAlignment) sync();
+ui.preview.onplay = () => {
+  if (reviewPending || !reviewBlob) { ui.preview.pause(); return; }
+  configurePlaybackSession();
 };
-ui.preview.onwaiting = () => { previewWaiting = true; stopSync(); };
-ui.preview.onseeking = () => { stopSync(); };
-ui.preview.onseeked = () => {
-  if (!ui.preview.paused && ui.preview.readyState >= 3) {
-    previewWaiting = false; if (syncNeedsAlignment) sync();
-  }
-};
-ui.preview.onratechange = () => { if (!ui.preview.paused) sync(); };
-ui.preview.onpause = () => { previewWaiting = false; stopSync(); };
-ui.preview.onended = stopSync;
-ui.offset.oninput = () => { if (ui.offset.disabled) return; format(); saveSettings(); if (!ui.preview.paused) sync(); };
-ui.offset.onchange = () => { if (!ui.preview.paused) sync(); };
+ui.offset.oninput = () => { if (ui.offset.disabled) return; format(); saveSettings(); queueReview(); };
+ui.offset.onchange = () => { if (!ui.offset.disabled && reviewTimer) queueReview(true); };
 ui.offsetValue.onclick = () => { if (ui.offset.disabled) return; ui.offset.value = '0'; ui.offset.oninput(); ui.offset.onchange(); };
 ui.again.onclick = async () => {
   if (exporting) { cancelSave(); return; }
-  inReview = false; stopSync(); retireAudioContext(); previewSongBuffer = null; music.muted = false; ui.preview.pause(); ui.preview.removeAttribute('src'); ui.preview.load();
+  inReview = false; cancelReview(); reviewPending = false; reviewBlob = null; retireAudioContext(); previewSongBuffer = null; music.muted = false; ui.preview.pause(); ui.preview.removeAttribute('src'); ui.preview.load();
   ui.preview.hidden = true; ui.live.hidden = false; ui.liveFrame.classList.remove('reviewing');
   ui.cameraSpace.hidden = false; ui.record.hidden = false; ui.save.hidden = true; ui.again.hidden = true;
   lockRecordingControls(false); ready(); message('');
@@ -602,20 +539,21 @@ function cancelSave() {
   exportController.abort(); ui.again.disabled = true; ui.againLabel.textContent = 'Cancelling…';
 }
 function updateSaveControls() {
-  ui.save.disabled = exporting; ui.save.setAttribute('aria-busy', String(exporting));
-  ui.saveIcon.hidden = exporting; ui.saveSpinner.hidden = !exporting;
-  ui.saveLabel.textContent = exporting ? '0%' : 'Save video';
+  ui.save.disabled = exporting || reviewPending || !reviewBlob; ui.save.setAttribute('aria-busy', String(exporting || reviewPending));
+  ui.saveIcon.hidden = exporting || reviewPending; ui.saveSpinner.hidden = !(exporting || reviewPending);
+  ui.saveLabel.textContent = exporting || reviewPending ? '0%' : 'Save video';
   ui.again.disabled = false; ui.againLabel.textContent = exporting ? 'Cancel' : 'Record again';
   ui.offset.disabled = ui.offsetValue.disabled = !inReview || exporting;
 }
 ui.save.onclick = async () => {
-  if (exporting) return;
+  if (exporting || reviewPending || !reviewBlob) return;
   try {
     exporting = true; exportController = new AbortController(); updateSaveControls(); message('');
     ui.preview.pause();
-    if (!videoBlob || !songFile || !Number.isFinite(ui.preview.duration) || !ui.preview.duration) throw new Error('Video is not ready to save yet.');
-    const { exportRecording } = await import('/fast-export.js?v=39');
-    const blob = await exportRecording({ video: videoBlob, song: songFile, songBuffer: previewSongBuffer, duration: ui.preview.duration, delay: songStart + offset(), startOffset: recordedSongOffset, mirrored: recordedMirrored, onProgress: percent => { if (!exportController.signal.aborted) ui.saveLabel.textContent = `${percent}%`; }, signal: exportController.signal });
+    const { saveRecording } = await import('/fast-export.js?v=40');
+    const blob = await saveRecording({ video: reviewBlob, mirrored: recordedMirrored,
+      onProgress: percent => { if (!exportController.signal.aborted) ui.saveLabel.textContent = `${percent}%`; },
+      signal: exportController.signal });
     exportController.signal.throwIfAborted();
     if (!blob.size) throw new Error('The exported video is empty.');
     const url = URL.createObjectURL(blob), link = document.createElement('a');
@@ -628,4 +566,4 @@ ui.save.onclick = async () => {
 };
 format();
 void startCamera();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=39').catch(console.warn);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=40').catch(console.warn);

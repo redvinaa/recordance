@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8');
 const source = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
-function app(exportRecording = async () => new Blob(['video']), { getUserMedia, orientation } = {}) {
+function app(exportRecording = async () => new Blob(['video']), { getUserMedia, orientation, prepareRecording = async () => new Blob(['review']) } = {}) {
   const elements = new Map(), intervals = new Map(), timeouts = new Map(), events = new Map();
   const contexts = [], sessionTypes = []; let wallTime = 0, timerId = 0;
   const target = name => ({ addEventListener(type, handler) {
@@ -43,12 +43,12 @@ function app(exportRecording = async () => new Blob(['video']), { getUserMedia, 
     setTimeout: callback => { timeouts.set(++timerId, callback); return timerId; }, clearTimeout: id => timeouts.delete(id),
     setInterval: callback => { intervals.set(++timerId, callback); return timerId; }, clearInterval: id => intervals.delete(id),
     requestAnimationFrame: callback => { frames.set(++frame, callback); return frame; }, cancelAnimationFrame: id => frames.delete(id),
-    loadExporter: async () => ({ exportRecording }),
+    loadExporter: async () => ({ saveRecording: exportRecording, exportRecording: prepareRecording }),
   });
   // Replace only the module loader; all application handlers run unchanged.
   vm.runInContext(source.replaceAll(/import\('\/fast-export\.js\?v=\d+'\)/g, 'loadExporter()'), context);
   const run = code => vm.runInContext(code, context);
-  const review = () => run(`inReview = true; videoBlob = new Blob(['take']); songFile = new Blob(['song']);
+  const review = () => run(`inReview = true; reviewBlob = new Blob(['review']); videoBlob = new Blob(['take']); songFile = new Blob(['song']);
     recordedSongOffset = 10; songStart = 0; previewSongBuffer = { duration: 180 };
     audioContext = new AudioContext(); lockRecordingControls(true);`);
   return { elements, run, review, contexts, sessionTypes,
@@ -58,29 +58,6 @@ function app(exportRecording = async () => new Blob(['video']), { getUserMedia, 
     nextFrame() { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); } };
 
 }
-
-test('positive timing delays playback, negative advances it, including fine adjustments', async () => {
-  const a = app(); a.review();
-  a.run('ui.preview.paused = false; ui.preview.currentTime = 2; ui.offset.value = 0; sync(true);');
-  await Promise.resolve();
-  assert.equal(a.run('previewMusicSource.offset'), 12);
-  for (const seconds of [0.5, -0.5, 0.01, -0.01, 0]) {
-    a.run(`ui.offset.value = ${Math.sign(seconds) * Math.sqrt(Math.abs(seconds))}; ui.offset.oninput();`);
-    assert.ok(Math.abs(a.run('previewMusicSource.offset') - (12 - seconds)) < 1e-9);
-  }
-  assert.equal(a.elements.get('offsetValue').textContent, '0 ms');
-});
-
-test('decoded music is scheduled after positive delay and stopped on pause', () => {
-  const a = app(); a.review();
-  a.run('ui.preview.paused = false; ui.preview.currentTime = 0; ui.offset.value = 1; sync();');
-  assert.equal(a.run('previewMusicSource.when'), 1);
-  assert.equal(a.run('previewMusicSource.offset'), 10);
-  a.run('ui.preview.currentTime = 1.02; sync();');
-  assert.ok(Math.abs(a.run('previewMusicSource.offset') - 10.02) < 1e-9);
-  a.run('ui.preview.pause();');
-  assert.equal(a.run('previewMusicSource == null'), true);
-});
 
 test('timing is unavailable before review, during recording and while saving', () => {
   const a = app();
@@ -131,143 +108,7 @@ test('save controls recover after export errors and successful retries', async (
   assert.equal(a.elements.get('saveSpinner').hidden, true);
 });
 
-test('decoded preview bypasses the separate media player and its startup latency', () => {
-  const a = app(); a.review();
-  a.run(`music.play = () => { throw new Error('Review must not start a second media element'); };
-    ui.preview.paused = false; ui.preview.currentTime = 2; ui.offset.value = Math.sqrt(0.035); sync();`);
-  assert.ok(Math.abs(a.run('previewMusicSource.offset') - 11.965) < 1e-9);
-});
-
-test('saved video receives the same signed timing and selected song start as playback', async () => {
-  const calls = [];
-  const a = app(async options => { calls.push(options); return new Blob(['video']); }); a.review();
-  for (const delay of [-0.5, 0, 0.5]) {
-    a.run(`songStart = 0.1; ui.offset.value = ${Math.sign(delay) * Math.sqrt(Math.abs(delay))};`);
-    await a.run('ui.save.onclick()');
-    assert.ok(Math.abs(calls.at(-1).delay - (0.1 + delay)) < 1e-9);
-    assert.equal(calls.at(-1).startOffset, 10);
-  }
-});
-
-test('decoded preview schedules +35 ms exactly and reuses the same samples for export', async () => {
-  const calls = [];
-  const a = app(async options => { calls.push(options); return new Blob(['video']); }); a.review();
-  a.run(`globalThis.scheduled = [];
-    previewSongBuffer = { duration: 60 };
-    audioContext = { state: 'running', currentTime: 20, outputLatency: 0,
-      createBufferSource() { const node = { playbackRate: {}, connect() {}, disconnect() {}, stop() { this.stopped = true; }, start(when, offset) { this.when = when; this.offset = offset; } }; scheduled.push(node); return node; } };
-    ui.preview.currentTime = 2; ui.preview.paused = false;
-    ui.offset.value = Math.sqrt(0.035); ui.offset.oninput();`);
-  assert.ok(Math.abs(a.run('scheduled[0].offset') - 11.965) < 1e-9);
-  assert.equal(a.run('scheduled[0].when'), 20);
-  a.run('ui.offset.value = -Math.sqrt(0.035); ui.offset.oninput();');
-  assert.equal(a.run('scheduled[0].stopped'), true);
-  assert.ok(Math.abs(a.run('scheduled[1].offset') - 12.035) < 1e-9);
-  await a.run('ui.save.onclick()');
-  assert.equal(a.run('scheduled[1].stopped'), true);
-  assert.equal(calls[0].songBuffer, a.run('previewSongBuffer'));
-  assert.ok(Math.abs(calls[0].delay + 0.035) < 1e-9);
-});
-
-test('decoded preview compensates audio output latency and schedules delayed starts', () => {
-  const a = app(); a.review();
-  a.run(`previewSongBuffer = { duration: 60 };
-    audioContext = { state: 'running', currentTime: 20, outputLatency: 0.08,
-      createBufferSource() { return { playbackRate: {}, connect() {}, disconnect() {}, stop() {}, start(when, offset) { globalThis.start = { when, offset }; } }; } };
-    ui.preview.currentTime = 0; ui.preview.paused = false;
-    ui.offset.value = Math.sqrt(0.5); sync(true);`);
-  assert.ok(Math.abs(a.run('start.when') - 20.42) < 1e-9);
-  assert.equal(a.run('start.offset'), 10);
-  a.run('ui.preview.currentTime = 2; sync(true);');
-  assert.ok(Math.abs(a.run('start.offset') - 11.58) < 1e-9);
-});
-
 const settle = () => new Promise(resolve => setImmediate(resolve));
-
-test('Play after a long idle recording creates a fresh output context at the current video time', async () => {
-  const a = app(); a.review();
-  const stale = a.run('audioContext');
-  a.advance(70000);
-  a.run('ui.preview.currentTime = 70; ui.preview.paused = false; ui.preview.onplay();');
-  await settle();
-  assert.equal(stale.state, 'closed');
-  assert.notEqual(a.run('audioContext'), stale);
-  assert.equal(a.run('previewMusicSource.offset'), 80);
-  assert.equal(a.sessionTypes.at(-1), 'playback');
-});
-
-test('switching outputs rebuilds playback repeatedly without saving or reconnecting AirPods', async () => {
-  const a = app(); a.review();
-  a.run('ui.preview.paused = false; ui.preview.currentTime = 45; sync();');
-  for (const position of [46, 47, 48]) {
-    const old = a.run('audioContext'), source = a.run('previewMusicSource');
-    a.run(`ui.preview.currentTime = ${position};`);
-    a.fire('devices', 'devicechange'); await settle();
-    assert.equal(old.state, 'closed'); assert.equal(source.stopped, true);
-    assert.notEqual(a.run('audioContext'), old);
-    assert.equal(a.run('previewMusicSource.offset'), position + 10);
-    assert.equal(a.elements.get('preview').paused, false);
-  }
-  assert.ok(a.sessionTypes.includes('auto'));
-  assert.equal(a.sessionTypes.at(-1), 'playback');
-});
-
-test('output changes while paused never start playback and the next Play uses the new route', async () => {
-  const a = app(); a.review();
-  a.fire('devices', 'devicechange'); await settle();
-  assert.equal(a.run('audioContext'), null);
-  assert.equal(a.run('previewMusicSource'), undefined);
-  assert.equal(a.elements.get('preview').paused, true);
-  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
-  assert.ok(a.run('previewMusicSource'));
-});
-
-test('watchdog replaces a frozen render clock even when the context reports running', async () => {
-  const a = app(); a.review();
-  a.run('ui.preview.paused = false; sync();'); const old = a.run('audioContext');
-  a.advance(500); a.advance(1100); await settle();
-  assert.equal(old.state, 'closed'); assert.notEqual(a.run('audioContext'), old);
-  const healthy = a.run('audioContext');
-  a.advance(500); a.run('audioContext.currentTime += 1.1;'); a.advance(1100); await settle();
-  assert.equal(a.run('audioContext'), healthy);
-});
-
-test('an interruption that resume cannot clear pauses with a retry instead of looping silently', async () => {
-  const a = app(); a.review();
-  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
-  a.run(`globalThis.resumeCalls = 0;
-    audioContext.resume = () => { resumeCalls++; return Promise.resolve(); };
-    audioContext.state = 'interrupted'; audioContext.onstatechange();`);
-  await settle();
-  assert.equal(a.run('resumeCalls'), 1);
-  assert.equal(a.elements.get('preview').paused, true);
-  assert.match(a.elements.get('statusText').textContent, /Tap Play/);
-  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
-  assert.ok(a.run('previewMusicSource'));
-});
-
-test('backgrounding stops the old source and returning resynchronizes an active review', async () => {
-  const a = app(); a.review();
-  a.run('ui.preview.paused = false; sync();'); const old = a.run('audioContext');
-  a.run('document.hidden = true;'); a.fire('document', 'visibilitychange');
-  assert.equal(a.run('previewMusicSource'), null);
-  a.run('ui.preview.currentTime = 20; document.hidden = false;'); a.fire('document', 'visibilitychange'); await settle();
-  assert.equal(old.state, 'closed');
-  assert.equal(a.run('previewMusicSource.offset'), 30);
-  const current = a.run('audioContext'); a.fire('audioSession', 'statechange'); await settle();
-  assert.equal(a.run('audioContext'), current, 'our own session activation must not trigger a recovery loop');
-});
-
-test('pausing during a pending resume prevents late audio from restarting', async () => {
-  const a = app(); a.review();
-  a.run(`ui.preview.paused = false;
-    audioContext.state = 'suspended';
-    audioContext.resume = () => new Promise(resolve => { globalThis.finishResume = () => { audioContext.state = 'running'; resolve(); }; });
-    sync(); ui.preview.pause(); finishResume();`);
-  await settle();
-  assert.equal(a.run('previewMusicSource == null'), true);
-});
-
 
 test('opening the app requests camera access without pressing a camera button', async () => {
   const requests = [], camera = { getTracks: () => [], getVideoTracks: () => [{ getSettings: () => ({ width: 640, height: 480 }) }] };
@@ -279,19 +120,6 @@ test('opening the app requests camera access without pressing a camera button', 
   assert.equal(a.elements.has('camera'), false);
   assert.equal(a.elements.get('cameraSpace').hidden, false);
 });
-
-test('a resume promise that never resolves times out and leaves Play available for recovery', async () => {
-  const a = app(); a.review();
-  a.run(`ui.preview.paused = false; audioContext.state = 'suspended';
-    audioContext.resume = () => new Promise(() => {}); sync();`);
-  a.expireTimeouts(); await settle();
-  assert.equal(a.elements.get('preview').paused, true);
-  assert.equal(a.run('audioRecovery'), null);
-  assert.match(a.elements.get('statusText').textContent, /Tap Play/);
-  a.run('ui.preview.paused = false; ui.preview.onplay();'); await settle();
-  assert.ok(a.run('previewMusicSource'));
-});
-
 
 test('motion permission uses click activation and an explicit level button can retry denial', async () => {
   let requests = 0;
@@ -361,7 +189,6 @@ test('cancelling countdown never starts audible music or a recorder and permits 
   assert.equal(a.elements.get('record').disabled, false);
 });
 
-
 test('recording ignores positive and negative music timing at zero and delayed starts', async () => {
   for (const delay of [0, 3]) for (const timing of [-1, -0.035, 0, 0.035, 1]) {
     const a = app(); prepareCountdown(a, delay);
@@ -379,7 +206,6 @@ test('recording ignores positive and negative music timing at zero and delayed s
   }
 });
 
-
 test('stale HTML music time and a five-second countdown cannot enter the review alignment', async () => {
   const a = app(); prepareCountdown(a, 5);
   a.run("music.currentTime = 85; ui.songStartOffset.value = '17';");
@@ -389,4 +215,71 @@ test('stale HTML music time and a five-second countdown cannot enter the review 
   assert.equal(a.run('playedSources[0].position'), 17);
   assert.ok(Math.abs(a.run('songStart') - 0.08) < 1e-9);
   assert.deepEqual(Array.from(a.run('order')), ['record', 'song']);
+});
+
+test('review embeds signed timing once and Save uses that exact reviewed blob', async () => {
+  const prepared = [], saved = [];
+  const a = app(async options => { saved.push(options); return options.video; }, {
+    prepareRecording: async options => { prepared.push(options); return new Blob(['review-' + options.delay]); },
+  });
+  a.review();
+  for (const timing of [-0.5, -0.035, 0, 0.035, 0.5]) {
+    a.run(`songStart = 0.1; ui.offset.value = ${Math.sign(timing) * Math.sqrt(Math.abs(timing))}; queueReview(true);`);
+    await settle();
+    const options = prepared.at(-1), reviewed = a.run('reviewBlob');
+    assert.ok(Math.abs(options.delay - (0.1 + timing)) < 1e-9);
+    assert.equal(options.startOffset, 10);
+    assert.equal(options.copyVideo, true);
+    assert.equal(options.songBuffer, a.run('previewSongBuffer'));
+    await a.run('ui.save.onclick()');
+    assert.equal(saved.at(-1).video, reviewed);
+    assert.equal(saved.at(-1).delay, undefined, 'Save must never apply timing a second time');
+  }
+});
+
+test('a pending timing update blocks playback and saving until the newest soundtrack is ready', async () => {
+  const jobs = [], saved = [];
+  const a = app(async options => { saved.push(options); return options.video; }, {
+    prepareRecording: options => new Promise(resolve => jobs.push({ options, resolve })),
+  }); a.review();
+  a.run('ui.preview.paused = false; ui.preview.currentTime = 12; ui.offset.value = 1; queueReview(true);');
+  await settle();
+  assert.equal(a.elements.get('preview').paused, true);
+  assert.equal(a.elements.get('save').disabled, true);
+  await a.run('ui.save.onclick()'); assert.equal(saved.length, 0);
+  a.run('ui.offset.value = -1; queueReview(true);'); await settle();
+  assert.equal(jobs[0].options.signal.aborted, true);
+  jobs[1].resolve(new Blob(['latest'])); await settle();
+  const latest = a.run('reviewBlob');
+  jobs[0].resolve(new Blob(['obsolete'])); await settle();
+  assert.equal(a.run('reviewBlob'), latest);
+  a.run('ui.preview.onloadedmetadata();');
+  assert.equal(a.elements.get('preview').currentTime, 12);
+  assert.equal(a.elements.get('preview').paused, false);
+  assert.equal(a.elements.get('save').disabled, false);
+});
+
+test('native preview seeking and output changes never start a second audio clock', async () => {
+  const a = app(); a.review();
+  a.run('retireAudioContext(); music.play = () => { throw new Error("Second player started"); };');
+  const count = a.contexts.length;
+  for (const position of [40, 0, 12, 59]) {
+    a.run(`ui.preview.currentTime = ${position}; ui.preview.paused = false; ui.preview.onplay();`);
+    a.fire('devices', 'devicechange'); a.fire('window', 'focus');
+    assert.equal(a.elements.get('preview').currentTime, position);
+    assert.equal(a.contexts.length, count);
+    assert.equal(a.run('music.paused'), true);
+  }
+});
+
+test('leaving review cancels a timing update and prevents its late result replacing the camera', async () => {
+  let finish;
+  const a = app(undefined, { prepareRecording: () => new Promise(resolve => { finish = resolve; }) });
+  a.review(); a.run('queueReview(true);'); await settle();
+  const signal = a.run('reviewController.signal');
+  await a.run('ui.again.onclick()');
+  assert.equal(signal.aborted, true);
+  finish(new Blob(['late'])); await settle();
+  assert.equal(a.run('reviewBlob'), null);
+  assert.equal(a.elements.get('preview').hidden, true);
 });
