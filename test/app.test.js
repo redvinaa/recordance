@@ -356,3 +356,23 @@ test('cancelling countdown never starts audible music or a recorder and permits 
   assert.equal(a.run('music.volume'), 1);
   assert.equal(a.elements.get('record').disabled, false);
 });
+
+
+test('recording ignores positive and negative music timing at zero and delayed starts', async () => {
+  for (const delay of [0, 3]) for (const timing of [-1, -0.035, 0, 0.035, 1]) {
+    const a = app(); prepareCountdown(a, delay);
+    a.run(`ui.songStartOffset.value = '17'; ui.offset.value = ${Math.sign(timing) * Math.sqrt(Math.abs(timing))};
+      music.playbackRate = 0.5; globalThis.plays = [];
+      music.play = () => { plays.push({ position: music.currentTime, rate: music.playbackRate, muted: music.muted, recording: recorder?.state }); music.paused = false; return Promise.resolve(); };`);
+    await a.run('ui.record.onclick()');
+    if (delay) a.advance(delay * 1000);
+    await settle();
+    const audible = a.run('plays.filter(play => !play.muted)');
+    assert.equal(audible.length, 1, `delay=${delay}, timing=${timing}`);
+    assert.equal(audible[0].position, 17);
+    assert.equal(audible[0].rate, 1);
+    assert.equal(audible[0].recording, 'recording');
+    assert.equal(a.elements.get('offset').disabled, true);
+    assert.ok(Math.abs(a.run('offset()') - timing) < 1e-9, 'the review adjustment stays selected');
+  }
+});

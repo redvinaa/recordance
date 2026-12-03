@@ -44,7 +44,7 @@ html,body{height:100%;overflow:hidden;overscroll-behavior:none}main{height:100dv
 @keyframes save-spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.save-spinner{animation:none}}
 .timing-row .timing-reset{flex-basis:100px;width:100px}
-.timing-row:has(input:disabled){opacity:.45}
+
 
 .actions .camera-space{flex:1;min-width:0}.actions .camera-space[hidden]{display:none}
 
@@ -55,11 +55,14 @@ html,body{height:100%;overflow:hidden;overscroll-behavior:none}main{height:100dv
 .motion-permission[hidden],.reviewing .motion-permission,.has-photo .motion-permission{display:none}
 
 /* Keep the thumb radius and ruler inset identical in Safari, Chrome and Firefox. */
-#songStartOffset{-webkit-appearance:none;appearance:none;height:28px;padding:0;border:0;background:transparent}
-#songStartOffset::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:#dedde3}
-#songStartOffset::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:16px;height:16px;margin-top:-6px;border:0;border-radius:50%;background:#6551b5}
-#songStartOffset::-moz-range-track{height:4px;border:0;border-radius:2px;background:#dedde3}
-#songStartOffset::-moz-range-thumb{width:16px;height:16px;border:0;border-radius:50%;background:#6551b5}
-#songStartOffset:disabled{opacity:.4}
+.song-range{-webkit-appearance:none;appearance:none;height:28px;padding:0;border:0;background:transparent}
+.song-range::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:#dedde3}
+.song-range::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:16px;height:16px;margin-top:-6px;border:0;border-radius:50%;background:#6551b5}
+.song-range::-moz-range-track{height:4px;border:0;border-radius:2px;background:#dedde3}
+.song-range::-moz-range-thumb{width:16px;height:16px;border:0;border-radius:50%;background:#6551b5}
+.song-range:disabled{opacity:.4}
 .start-ticks{top:calc(50% + 10px)}
 .start-tick{transform:translateX(-50%)}
+
+.start-offset-row output{flex-basis:100px;width:100px}
+.timing-slider:after{top:calc(50% + 10px);transform:translateX(-50%)}

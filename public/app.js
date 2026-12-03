@@ -488,7 +488,7 @@ ui.record.onclick = async () => {
           lockRecordingControls(true); ui.offset.disabled = false; ui.offsetValue.disabled = false;
           ui.save.disabled = ui.again.disabled = true; message('Preparing preview…');
           try {
-            const { preparePreview } = await import('/fast-export.js?v=37');
+            const { preparePreview } = await import('/fast-export.js?v=38');
             videoBlob = await preparePreview(original);
           } catch (e) {
             console.warn('Could not remux preview; using original recording.', e);
@@ -508,6 +508,9 @@ ui.record.onclick = async () => {
           ui.save.disabled = ui.again.disabled = false;
           message(diagnoseVideo ? 'Diagnostic: preview plays without music.' : '');
         };
+        // Music timing is a review/export adjustment only. Start the recording
+        // song at the selected source position and normal speed, regardless of it.
+        music.currentTime = recordedSongOffset; music.playbackRate = 1;
         recorder.start(); const recordingStart = performance.now();
         startPending = false; ui.stopLabel.textContent = 'Stop'; message('');
         if (recordedSongOffset < music.duration) {
@@ -605,7 +608,7 @@ ui.save.onclick = async () => {
     exporting = true; exportController = new AbortController(); updateSaveControls(); message('');
     ui.preview.pause();
     if (!videoBlob || !songFile || !Number.isFinite(ui.preview.duration) || !ui.preview.duration) throw new Error('Video is not ready to save yet.');
-    const { exportRecording } = await import('/fast-export.js?v=37');
+    const { exportRecording } = await import('/fast-export.js?v=38');
     const blob = await exportRecording({ video: videoBlob, song: songFile, songBuffer: previewSongBuffer, duration: ui.preview.duration, delay: songStart + offset(), startOffset: recordedSongOffset, mirrored: recordedMirrored, onProgress: percent => { if (!exportController.signal.aborted) ui.saveLabel.textContent = `${percent}%`; }, signal: exportController.signal });
     exportController.signal.throwIfAborted();
     if (!blob.size) throw new Error('The exported video is empty.');
@@ -619,4 +622,4 @@ ui.save.onclick = async () => {
 };
 format();
 void startCamera();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=37').catch(console.warn);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js?v=38').catch(console.warn);
