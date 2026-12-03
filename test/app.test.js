@@ -323,34 +323,38 @@ test('start offset ruler labels endpoints and major ticks with song times', () =
 });
 
 function prepareCountdown(a, delay) {
-  a.run(`globalThis.order = []; beep = () => {};
+  a.run(`globalThis.order = []; globalThis.playedSources = []; beep = () => {};
+    getSongBuffer = () => Promise.resolve({ duration: 90 });
     globalThis.MediaRecorder = window.MediaRecorder = class {
       constructor() { this.state = 'inactive'; }
       start() { this.state = 'recording'; order.push('record'); }
       stop() { this.state = 'inactive'; }
     };
+    AudioContext.prototype.createBufferSource = function() { return {
+      playbackRate: {}, connect() {}, disconnect() {}, stop() { this.stopped = true; },
+      start(when, position) { order.push('song'); playedSources.push({ position, rate: this.playbackRate.value, recording: recorder?.state, time: performance.now() }); }
+    }; };
     stream = {}; songReady = songIdentityReady = true; startDelay = ${delay}; music.duration = 90;
-    music.play = () => { order.push(music.muted && music.volume === 0 ? 'muted unlock' : 'audible song'); music.paused = false; return Promise.resolve(); };`);
+    music.play = () => { throw new Error('Recording must never play or prime the HTML music element'); };`);
 }
 
-test('first recording keeps music muted throughout countdown and starts audible music after recording', async () => {
+test('first recording never plays or primes music during countdown and starts it only after recording', async () => {
   const a = app(); prepareCountdown(a, 3);
   await a.run('ui.record.onclick()');
-  assert.deepEqual(Array.from(a.run('order')), ['muted unlock']);
-  assert.equal(a.run('music.muted'), true);
-  assert.equal(a.run('music.volume'), 0);
+  assert.deepEqual(Array.from(a.run('order')), []);
+  assert.equal(a.run('recordingMusicSource'), undefined);
   assert.equal(a.run('music.paused'), true);
   a.advance(2999); await settle();
-  assert.deepEqual(Array.from(a.run('order')), ['muted unlock']);
+  assert.deepEqual(Array.from(a.run('order')), []);
   a.advance(1); await settle();
-  assert.deepEqual(Array.from(a.run('order')), ['muted unlock', 'record', 'audible song']);
+  assert.deepEqual(Array.from(a.run('order')), ['record', 'song']);
 });
 
 test('cancelling countdown never starts audible music or a recorder and permits another take', async () => {
   const a = app(); prepareCountdown(a, 5);
   await a.run('ui.record.onclick()'); a.advance(1000);
   a.run('ui.stop.onclick()'); a.advance(6000); await settle();
-  assert.deepEqual(Array.from(a.run('order')), ['muted unlock']);
+  assert.deepEqual(Array.from(a.run('order')), []);
   assert.equal(a.run('music.paused'), true);
   assert.equal(a.run('music.muted'), false);
   assert.equal(a.run('music.volume'), 1);
@@ -361,13 +365,11 @@ test('cancelling countdown never starts audible music or a recorder and permits 
 test('recording ignores positive and negative music timing at zero and delayed starts', async () => {
   for (const delay of [0, 3]) for (const timing of [-1, -0.035, 0, 0.035, 1]) {
     const a = app(); prepareCountdown(a, delay);
-    a.run(`ui.songStartOffset.value = '17'; ui.offset.value = ${Math.sign(timing) * Math.sqrt(Math.abs(timing))};
-      music.playbackRate = 0.5; globalThis.plays = [];
-      music.play = () => { plays.push({ position: music.currentTime, rate: music.playbackRate, muted: music.muted, recording: recorder?.state }); music.paused = false; return Promise.resolve(); };`);
+    a.run(`ui.songStartOffset.value = '17'; ui.offset.value = ${Math.sign(timing) * Math.sqrt(Math.abs(timing))}; music.playbackRate = 0.5;`);
     await a.run('ui.record.onclick()');
     if (delay) a.advance(delay * 1000);
     await settle();
-    const audible = a.run('plays.filter(play => !play.muted)');
+    const audible = a.run('playedSources');
     assert.equal(audible.length, 1, `delay=${delay}, timing=${timing}`);
     assert.equal(audible[0].position, 17);
     assert.equal(audible[0].rate, 1);
@@ -375,4 +377,16 @@ test('recording ignores positive and negative music timing at zero and delayed s
     assert.equal(a.elements.get('offset').disabled, true);
     assert.ok(Math.abs(a.run('offset()') - timing) < 1e-9, 'the review adjustment stays selected');
   }
+});
+
+
+test('stale HTML music time and a five-second countdown cannot enter the review alignment', async () => {
+  const a = app(); prepareCountdown(a, 5);
+  a.run("music.currentTime = 85; ui.songStartOffset.value = '17';");
+  await a.run('ui.record.onclick()');
+  a.run('audioContext.outputLatency = 0.08;');
+  a.advance(5000); await settle();
+  assert.equal(a.run('playedSources[0].position'), 17);
+  assert.ok(Math.abs(a.run('songStart') - 0.08) < 1e-9);
+  assert.deepEqual(Array.from(a.run('order')), ['record', 'song']);
 });
